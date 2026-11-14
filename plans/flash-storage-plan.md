@@ -1,357 +1,365 @@
-# Plan: Replace SD card with onboard flash memory
+# Plan: Onboard flash storage as a compile-time alternative to the SD card
 
 **Status:** Draft
-**Created:** 2026-10-29
+**Created:** 2026-10-29 (revised 2026-11-14 against ADR-001, FR-013–015, UC-002)
 
 ## Summary
 
-Replace the leaf node's removable SD card (`SdFat`, `src/leaf_node.cc`) with the
-RocketScream Mini Ultra Pro V3's onboard 2 MB SPI flash chip (`FLASH_CS`, pin 4,
-already wired and partially initialized but dormant — `SerialFlash.begin()`/
-`.sleep()` run in `setup()` today under the comment "RocketScream's built-in flash
-not used") as the medium for both the per-cycle sensor-data log (FR-002) and the
-debug log (FR-009), including the storage-error reporting path (FR-010).
+Add the RocketScream Mini Ultra Pro V3's onboard 2 MB SPI flash chip (`FLASH_CS`,
+pin 4, already wired and initialized-then-slept in `setup()` today) as a second
+local-storage medium, selected at compile time next to the existing SD card path
+(ADR-001). The SD build keeps its current behavior, including the SD debug log.
+The flash build stores each reading as a fixed-size binary record (a raw
+`data_message_t` dump, 28 bytes host-measured) in one preallocated file, has no
+debug log, and stops writing when the file is full while it keeps reporting over
+LoRa (FR-015). Reading the data back needs boot code that detects a desktop
+reader program without breaking firmware upload (FR-014), and the reader program
+itself (FR-013, UC-002).
 
-This is a medium swap plus one deliberate encoding change: the per-cycle
-sensor-data log switches from today's ASCII CSV text (`data_message_to_string()`)
-to a raw binary dump of `data_message_t` — the "naive raw struct dump" variant
-measured in `docs/deep-dives/flash-sample-capacity.md` ("Binary — two variants"),
-28 bytes/record including the `type` field and compiler alignment padding, decided
-2026-10-31. The debug log (FR-009, free-text diagnostics) is unaffected and stays
-textual — a fixed-size binary record doesn't apply to arbitrary diagnostic
-messages.
+Revision note: the 2026-10-29/10-31 draft planned a straight SD → flash
+replacement with the debug log moved to flash and per-boot numbered files.
+ADR-001 changed all three, so this revision replaces that plan rather than
+patching it. See the Work Log.
 
 ## Requirements traced
 
-- FR-002 — Leaf node logs each reading locally to the SD card
-- FR-009 — Leaf node writes debug diagnostics to a log file on the SD card when
-  debug mode is enabled
-- FR-010 — Leaf node reports hardware/SD-card errors to the main node over LoRa
-  when they occur
-- UC-001 — main flow step 4 (local logging), the "LoRa transmission is not
-  acknowledged" alternate flow (reading remains on local storage), and the
-  "Debug mode enabled" alternate flow are all touched
-- NFR-001 / NFR-002 — not directly satisfied by this plan, but relevant context:
-  removing the SD card's physical power-switch sequencing (`SD_PWR`,
-  `SD_POWER_ON_DELAY` = 200 ms, `SD_CARD_WAIT` = 2 s settle-sleep before power-off)
-  in favor of the flash chip's SPI `sleep()`/`wakeup()` commands plausibly reduces
-  per-cycle awake time, which bears on these targets — not quantified here, not
-  claimed as satisfied
-
-### Requirement wording needs updating — flagged, not applied
-
-FR-002, FR-009, FR-010, and UC-001 all name "the SD card" specifically in their
-requirement text, not just as an implementation detail someone chose once — the
-medium is written into the requirement itself. Per `CLAUDE.md`'s core discipline,
-I'm not silently rewriting requirement text. The underlying capability each
-describes (log locally, write a debug log locally, report local-storage hardware
-errors) is unchanged by this plan — only the medium is. Proposed replacement text,
-for your review (Phase 1 below applies it only on your go-ahead, via
-`/new-requirement` or a direct edit — your call):
-
-| ID | Current text | Proposed text |
-|---|---|---|
-| FR-002 | "...logs each reading locally to the SD card" | "...logs each reading locally to onboard flash memory" |
-| FR-009 | "...writes debug diagnostics to a log file on the SD card..." | "...writes debug diagnostics to a log file on onboard flash memory..." |
-| FR-010 | "...reports hardware/SD-card errors to the main node..." | "...reports hardware/flash-storage errors to the main node..." |
-| UC-001 | Preconditions: "...with SD card and LoRa transceiver present..."; main flow step 4: "...logs the reading to the SD card..."; alternate flow: "...reading remains on the SD card..." | "...with onboard flash storage and LoRa transceiver present..."; "...logs the reading to onboard flash memory..."; "...reading remains in onboard flash storage..." |
-
-These are wording corrections to keep existing IDs accurate, not new
-requirements — no new `FR-###`/`UC-###` is proposed, and none should be marked
-`Superseded` (the capability isn't dropped, only its medium is named differently).
+- **ADR-001** — the decision this plan implements: flash as a compile-time
+  alternative to SD, binary records in one fixed-size file, no debug log in the
+  flash build, stop-writing-when-full.
+- FR-002 — log each reading locally (today: "to the SD card"; wording change
+  proposed in Phase 1)
+- FR-009 — SD debug log; kept as-is in the SD build, absent in the flash build
+- FR-010 — report storage/hardware errors to the main node; storage error
+  constants must cover both builds
+- FR-013 — desktop reader program downloads stored records over USB
+- FR-014 — boot-time reader detection; normal boot and firmware upload unaffected
+- FR-015 — flash full: stop writing, keep sending over LoRa, set a status bit
+- UC-001 — main flow step 4 and the "LoRa not acknowledged" alternate flow
+  (reading kept in local storage)
+- UC-002 — operator downloads stored measurements
+- FR-003, NFR-005 — context for FR-015: once flash is full, LoRa delivery is the
+  only copy of a reading
+- FR-005, FR-011, NFR-006 — context only: the `# SLOT` and `# SYNC` diagnostic
+  lines that `loop()` and `update_time()` now write to the data log come from
+  this work, and have no home in a binary record file (Open questions)
+- NFR-001 / NFR-002 — context: flash `sleep()`/`wakeup()` replaces the SD power
+  cycle (200 ms power-on delay + 2 s settle-sleep), which plausibly shortens each
+  wake cycle. Not quantified, not claimed as satisfied.
 
 ## Constraints considered
 
 - **IC-001** (SAMD21, ~32 KB RAM, no dynamic allocation after `setup()`,
-  `Arduino.h`-free logic layer / thin hardware-adapter split): the new flash I/O
-  path must use fixed-size buffers exactly like today's SD path
-  (`error_info[256]`, the 320-byte `debug_log()` line buffer) — no `String`, no
-  `new`/`malloc`. Per `TASK-001`'s established split, the pure bookkeeping pieces
-  (write-offset tracking, capacity checks, filename selection) belong in
-  `leaf_node_logic.cc`/`.h` so they get native test coverage; the actual
-  `SerialFlash` calls stay in `leaf_node.cc` as the hardware-adapter layer,
-  mirroring how `bump_log_file_name()` is already split out.
-- **IC-003** (battery-only, unattended field deployment; drives the
-  standby/sleep design): the flash chip's `sleep()`/`wakeup()` SPI commands
-  replace the SD card's GPIO power-switch + settle-wait sequence. This plan
-  must confirm (Open Questions) that `wakeup()` needs no equivalent settle delay
-  before the chip is read/write-ready — not assumed.
-- **IC-004** (no radio besides LoRa): not directly affected — this plan doesn't
-  touch the LoRa path beyond renaming constants in Phase 5.
-- **IC-005** (≤15 leaf nodes, main-node wake-window budget): not affected — local
-  storage is independent of the LoRa slot schedule.
-- **IC-007** (enclosure/cable glands must stay IP68): not a conflict, and
-  plausibly a secondary benefit — removing a physically-accessible, removable SD
-  card slot removes one enclosure penetration that today must be sealed. Not
-  claimed as a requirement this plan satisfies; flagged for whoever owns the
-  enclosure design to consider.
-- **IC-008** (BOM cost < $100/unit): plausibly a secondary benefit — the flash
-  chip is already part of the RocketScream board's cost; removing a discrete SD
-  card + holder is a BOM reduction, not an addition. Not quantified here.
+  Arduino-free logic layer): every flash path uses fixed-size buffers (one
+  record-sized read buffer for end-of-data recovery, a fixed transfer buffer for
+  the reader protocol), with no `String` and no `new`/`malloc`. The pure pieces
+  (record-offset math, end-of-data search, fits-in-file check, reader-protocol
+  parsing and framing) go into `leaf_node_logic.cc`/`.h` with native tests,
+  following TASK-001's split. `SerialFlash` and `SerialUSB` calls stay in
+  `leaf_node.cc`.
+- **IC-003** (battery only): two power impacts. (a) Flash sleep/wake replaces the
+  SD power sequence (Phase 3); whether `wakeup()` needs a settle delay is still
+  unconfirmed (Open questions). (b) FR-014's detection window adds awake time to
+  every boot. `setup()` already stays awake for `BOOT_SAFETY_DELAY` (10 s,
+  `src/leaf_node.cc:198`, `:960`) so firmware upload remains possible. Detecting
+  the reader inside that existing window adds no awake time, but the window
+  length is still TBD in FR-014. It happens once per boot, not once per wake.
+- **IC-004** (no radio besides LoRa): USB is a wired link to a computer, not a
+  radio and not a path to the main node, so there's no conflict. Kept as a
+  citation, as in UC-002.
+- **IC-005** (≤ 15 nodes, slot budget): not affected. Reader detection happens in
+  `setup()` before the first slot, and local storage doesn't touch the LoRa
+  schedule.
+- **IC-007** (IP68 enclosure): no change. The SD build keeps the card slot, so
+  the earlier draft's "one fewer penetration" benefit applies only if a future
+  hardware revision drops SD.
+- **IC-008** (BOM < $100): flash-build units could leave out the SD card. That's
+  a benefit, not a risk, and isn't quantified here.
+- **IC-002** (US ISM band): not affected.
 
-No constraint is violated by this plan. IC-003's power-budget intent is the one
-constraint whose satisfaction genuinely depends on an unverified assumption
-(flash wake timing) — flagged above and in Open Questions rather than assumed.
+No constraint is violated.
 
 ## Phases
 
-### Phase 1 — Apply the requirement wording updates (pending your approval above)
+### Phase 1 — Requirement wording for the two builds (pending approval)
 
-**Goal:** FR-002, FR-009, FR-010, and UC-001 describe the storage medium
-accurately once this plan lands.
-**Satisfies:** FR-002, FR-009, FR-010, UC-001
+**Goal:** FR-002, FR-009, FR-010 and UC-001 stop naming the SD card as the only
+medium, consistent with ADR-001.
+**Satisfies:** FR-002, FR-009, FR-010, UC-001 (ADR-001 Consequences)
 
-Steps:
-1. Apply the proposed text from the table above to
-   `docs/requirements/functional-requirements.md` and
-   `docs/requirements/use-cases.md` — only after you confirm the wording (or
-   supply different wording).
+Proposed wording. Nothing is applied until you confirm it, either by direct edit
+or with `/new-requirement`:
 
-**Risks:** None — documentation only. Deliberately sequenced first so the rest of
-this plan's phase citations point at accurate requirement text.
+| ID | Current | Proposed |
+|---|---|---|
+| FR-002 | "...logs each reading locally to the SD card" | "...logs each reading to local storage (SD card or onboard flash, selected at compile time — ADR-001)" |
+| FR-009 | "...writes debug diagnostics to a log file on the SD card when debug mode is enabled" | Unchanged text, with "(SD build only — ADR-001)" added |
+| FR-010 | "...reports hardware/SD-card errors..." | "...reports hardware/local-storage errors..." |
+| UC-001 | Preconditions, step 4 and the alternate flow say "SD card"; FR-015 is missing from Related | "local storage (SD card or onboard flash)"; add an alternate flow "Flash full → reading is not stored locally, still transmitted, status bit set (FR-015)"; add FR-015 to Related |
 
-### Phase 2 — Flash chip sleep/wake lifecycle, replacing the SD power sequence
+These are rewordings, not new requirements: no capability is dropped, so nothing
+is marked Superseded.
 
-**Goal:** `flash_sleep()`/`flash_wakeup()` functions take over the role
-`shutdown_sd_card()`/`wake_up_sd_card()` play today in the standby loop
-(`src/leaf_node.cc:694-743`), using the SPI commands `SerialFlash.sleep()`/
-`.wakeup()` — already called once, dormantly, in `setup()` today
-(`src/leaf_node.cc:796-797`).
-**Satisfies:** FR-002 (storage lifecycle, no behavior change to what's logged)
+**Risks:** None. Documentation only.
 
-Steps:
-1. Add `flash_sleep()`: call `SerialFlash.wait()` (blocks until any in-flight
-   write/erase completes) then `SerialFlash.sleep()`, replacing
-   `shutdown_sd_card()`'s RTC-alarm-driven 2 s settle-sleep + `SD_PWR` power-cut.
-2. Add `flash_wakeup()`: call `SerialFlash.wakeup()`, replacing
-   `wake_up_sd_card()`'s `SD_PWR` power-on + 200 ms settle delay + `sd.begin()`.
-3. Remove `SD_PWR`, `SD_POWER_ON_DELAY`, `SD_CARD_WAIT`, and the SD-specific
-   `#define SD_CS 10` pin assignment; the flash chip has no removable-media power
-   line to switch and is already selected via the existing `FLASH_CS` pin.
-4. Replace the existing `#define SD 1` / `#if SD` conditional-compilation axis
-   (already used at 7 sites: `src/leaf_node.cc:86,357,400,694,698,735,741,857`)
-   with an equivalent `#define FLASH_STORAGE 1` / `#if FLASH_STORAGE` — the
-   codebase already has this exact "is local storage present" axis built in;
-   this reuses it rather than inventing a new one.
-5. Update the SPI-bus CS-deselect block (`src/leaf_node.cc:804-812`) to deselect
-   `FLASH_CS` alongside `RFM95_CS`; drop the `SD_CS` deselect.
+### Phase 2 — Compile-time storage selection
 
-**Risks:** Needs the onboard chip's actual part number/datasheet confirmed to
-know whether `wakeup()` requires any minimum delay before the first read/write
-(SD required 200 ms; flash chips typically need much less, but "much less" isn't
-"none" — don't assume zero). See Open Questions.
-
-### Phase 3 — Data log: store `data_message_t` as a raw binary record on flash
-
-**Goal:** `get_new_log_filename()`/`get_log_filename()` still select a new
-numbered file once per boot (same rollover behavior as today), but the per-cycle
-record written to it is now a fixed 28-byte raw dump of `data_message_t`
-(the "naive raw struct dump" from `docs/deep-dives/flash-sample-capacity.md`)
-instead of an ASCII CSV line — replacing `write_header()`/`log_data()`'s text
-output and, necessarily, their `const char *` API (see step 2).
-**Satisfies:** FR-002
+**Goal:** One build flag chooses SD or flash; the SD build is byte-for-byte
+unchanged in behavior.
+**Satisfies:** ADR-001, FR-002
 
 Steps:
-1. Reuse `bump_log_file_name()` (`leaf_node_logic.cc`, already Arduino-free and
-   unit-tested) unchanged for the next-unused-name search, but against
-   `SerialFlash::exists()` instead of `sd.exists()`. Rename the file-naming
-   scheme's extension away from `.csv` (`FILE_BASE_NAME "00.csv"` at
-   `src/leaf_node.cc:307`) since the content is no longer text — e.g.
-   `DataNN.bin`.
-2. **API correction, not just a library swap:** today's `log_data(const char
-   *file_name, const char *data)` (`src/leaf_node.cc:399-434`) writes a
-   null-terminated string and relies on `strlen`-style semantics implicitly
-   (via `file.write(data)` writing up to the embedded `'\0'`). A raw
-   `data_message_t` dump routinely contains embedded zero bytes — `status` is
-   `0x00` in most of the real sample data (`node_test_data_1.2026`), and the
-   high bytes of `message`/`time`/`battery` are zero early in a deployment —
-   so this signature is unusable for binary records as-is. Add a
-   separate write path taking an explicit length, e.g. `log_data_record(const
-   char *file_name, const void *data, size_t len)`, used only for this binary
-   record; the existing `const char *` `log_data()` stays as-is for the debug
-   log (Phase 4, still textual).
-3. Replace `file.open(name, O_WRONLY|O_CREAT|O_APPEND)` with
-   `SerialFlash.create(name, MAX_FILE_SIZE)` (once, when the name doesn't exist
-   yet) followed by `SerialFlash.open(name)` — `SerialFlash` preallocates a fixed
-   capacity at creation time; it has no `O_APPEND` concept.
-4. Track the current write offset for the open file in a RAM variable, set once
-   when the file is created/opened in `setup()` and advanced by `sizeof
-   (data_message_t)` after each successful `write()`. Sound specifically because
-   the file is never reopened after a reset (new file every boot, confirmed by
-   reading `src/leaf_node.cc:321-434`, `862-875`) — RAM persists across
-   `rtc.standbyMode()` (not a reset) for the life of one boot session.
-5. Decide whether `write_header()`'s role survives at all: its current content
-   (`"# Start Log\n"`, a human-readable text marker) doesn't mean anything in a
-   fixed-record binary stream. Options — drop it entirely (the per-prompt
-   framing in the capacity deep-dive already assumes a reader program supplies
-   context/metadata), or replace it with a small fixed-size binary header
-   (e.g. a magic number/version byte) so a reader can distinguish this format
-   from a stray/corrupt file. Not decided here — see Open Questions.
-6. Define what happens when a file's preallocated capacity is exhausted mid-boot
-   — `SerialFlashFile::write()` silently returns fewer bytes than requested once
-   full, rather than erroring. No existing SD-based behavior to carry over here;
-   see Open Questions (now with concrete sizing from the capacity deep-dive —
-   28 bytes/record, ~74,898 records for the full 2 MiB chip, ~8.6 years at the
-   hourly default — to reason about a per-file budget against).
-7. Replace `sd.sdErrorCode()`-based error messages in `log_data_record()` with
-   whatever failure signal `SerialFlash` actually exposes — its public header
-   has no per-operation error code beyond `ready()`; needs a look at
-   `SerialFlashChip.cpp` at implementation time. See Open Questions.
-8. Extract the pure parts (offset bookkeeping, "does this write fit" check,
-   next-name selection) into `leaf_node_logic.cc`/`.h` per IC-001/TASK-001's
-   established split, each backed by a native Unity test; leave the
-   `SerialFlash.create/open/write` calls themselves in `leaf_node.cc`.
+1. Replace the hard-coded `#define SD 1` (`src/leaf_node.cc:86`) with a build flag
+   set in `platformio.ini`'s `[common_env_data]`, e.g. `-D LOG_STORAGE_FLASH=0|1`.
+   Derive `SD` (and a `FLASH_LOG` macro) from it so the existing `#if SD` sites
+   (`:357, :400, :694, :698, :735, :741, :857`) keep working for the SD build.
+2. Add `#error`s for combinations that don't make sense: `LOG_STORAGE_FLASH=1`
+   with `DEBUG_LOG=1` (the flash build has no debug log, per ADR-001). The
+   checked-in `platformio.ini` sets `DEBUG_LOG=1` today, so the flash build must
+   set it to 0 explicitly.
+3. In the flash build, if the board still has an SD socket fitted, hold `SD_PWR`
+   low (card unpowered) and `SD_CS` high (deselected) from `setup()` on, so an
+   unused card neither draws power nor drives the SPI bus.
+4. Confirm both configurations compile cleanly with `-Wall -Wextra`, and that
+   `pio check` stays clean.
 
-**Risks:** Largest, highest-risk phase — a real data-model change (grow-by-append
-text → fixed-capacity-at-creation binary), not a mechanical library swap. No
-native test exists for this path today (same gap BUG-003's fix plan already
-flagged: `setup()` lives in the `Arduino.h`-including monolith) — this phase's
-extraction step (8) is what makes a regression test possible at all. A partial/
-truncated write (e.g. power loss mid-record) leaves a corrupt fixed-size struct
-for that one record rather than a still-mostly-readable truncated text line, the
-way today's ASCII log degrades — a reader program needs to tolerate a possibly-
-truncated final record, worth calling out since it's a real behavior change from
-today's format, not just smaller files.
+**Risks:** Low. The main risk is a `#if` site missed so that the SD build's
+behavior changes; step 4's dual build and Phase 9's SD regression run catch it.
 
-### Phase 4 — Debug log: cross-reboot append on flash
+### Phase 3 — Flash sleep/wake lifecycle (flash build)
 
-**Goal:** `debug_log()` / `DEBUG_LOG_FILE_NAME` keeps today's behavior — one
-fixed-name file, appended across every reboot for the life of the device, not
-just one boot session (confirmed in `plans/sd-debug-log-plan.md` and by
-`get_new_log_filename()` never being called for this file).
-**Satisfies:** FR-009
-
-This is the one place in scope needing genuine cross-reset append, unlike Phase
-3's per-boot file: `SerialFlash.open()` returns a file positioned at offset 0
-with no record of how much was previously written, so Phase 3's "track offset in
-RAM" approach doesn't carry over here — a reset loses that RAM state.
+**Goal:** `flash_sleep()`/`flash_wakeup()` take the place of
+`shutdown_sd_card()`/`wake_up_sd_card()` in `sleep_node()`
+(`src/leaf_node.cc:694-743`) when the flash build is selected.
+**Satisfies:** FR-002, IC-003
 
 Steps:
-1. `SerialFlash.create(DEBUG_LOG_FILE_NAME, SIZE)` once, guarded by `exists()` so
-   later boots don't recreate (and implicitly erase) it.
-2. At boot, before the first `debug_log()` write, determine where prior data
-   actually ends within the preallocated file. No committed approach — see Open
-   Questions; candidates include scanning for the first erased-byte run or
-   persisting a small separate offset record, each with its own correctness and
-   flash-wear tradeoffs that need investigation, not a guess, before committing.
-3. Confirmed from `node_test_data_1.2026` sample data: the debug log accumulates
-   roughly 4x faster than the data-sample log over the same period (one sample
-   pair: 58 KB vs 13.8 KB), and the checked-in `platformio.ini` currently builds
-   with `DEBUG_LOG=1` by default (not off) — so this path is active in the
-   current field-trial configuration, not a rarely-exercised corner. Size the
-   preallocated capacity (and the capacity-exhaustion behavior, shared with
-   Phase 3's open question) accordingly.
+1. `flash_sleep()`: `SerialFlash.wait()` (lets any in-flight program/erase
+   finish), then `SerialFlash.sleep()`.
+2. `flash_wakeup()`: `SerialFlash.wakeup()`, plus whatever settle delay the
+   chip's datasheet requires (Open questions; no delay is assumed).
+3. Replace the dormant `SerialFlash.begin()`/`.sleep()` pair in `setup()`
+   (`:795-798`, "built-in flash not used") with a real initialization in the
+   flash build. If `SerialFlash.begin(FLASH_CS)` fails, set the existing storage
+   init bit (Phase 6) and blink, mirroring `SD_BEGIN_FAIL`.
+4. Deselect `FLASH_CS` in the SPI-bus CS block (`:804-812`) next to `RFM95_CS`.
 
-**Risks:** The cross-reset offset-recovery design (step 2) is unresolved and is
-this phase's real risk — flagged explicitly rather than picking an approach here.
+**Risks:** Wake timing is unconfirmed until the chip's part number is known
+(`SerialFlash.readID()` can report it on the bench).
 
-### Phase 5 — Rename storage-related status bits and error strings (FR-010)
+### Phase 4 — Flash data log: one preallocated file of binary records
 
-**Goal:** `SD_CARD_INIT_ERROR`, `SD_CARD_WAKEUP_ERROR`, `SD_FILE_ENTRY_WRITE_ERROR`,
-`SD_NO_MORE_NAMES`, `SD_BEGIN_FAIL`, `SD_WRITE_HEADER_FAIL`,
-`SD_LOG_FILE_NAME_FAIL` get flash-appropriate names; the `status` byte's bit
-*positions* and the wire format sent to the main node are unchanged.
+**Goal:** Each reading is appended as one fixed-size raw `data_message_t` record
+to a single preallocated file, and the write position survives resets.
+**Satisfies:** FR-002, UC-001 step 4, ADR-001
+
+Steps:
+1. `static_assert(sizeof(data_message_t) == N)` with N measured on the
+   `arm-none-eabi-g++` target. The 28 bytes in
+   `docs/deep-dives/flash-sample-capacity.md` were measured with the host compiler.
+   The record layout is the on-flash format, and the reader (Phase 8) depends on
+   it.
+2. At boot, if the data file doesn't exist, create it once with
+   `SerialFlash.createErasable(name, size)`. `createErasable` aligns the file to
+   erase blocks, which the future erase program will need to clear the file
+   without `eraseAll()`. The size is the largest whole number of records that
+   fits the chip (Open questions). Never recreate an existing file.
+3. **End-of-data recovery** (this replaces the earlier draft's "new file every
+   boot, offset kept in RAM", which no longer holds because the file now lives
+   across resets): erased flash reads `0xFF`, and a valid record's `type` field
+   is never `0xFFFFFFFF`. Records are written strictly in order, so the first
+   erased record slot can be found by binary search over record indices, about
+   17 one-record reads for ~75 k slots. Put the search in `leaf_node_logic` as a
+   pure function over a "read record i" callback, with native tests: empty,
+   full, single record, and a torn last record.
+4. Add `log_data_record(const void *data, size_t len)`. `log_data()` takes a
+   `const char *` and can't write records that contain zero bytes. Write at the
+   current offset, then advance it in RAM.
+5. **Torn writes:** if power is lost mid-record, the last slot may be partly
+   written. The recovery in step 3 treats any slot that isn't fully erased as
+   used, so the next record starts after it. The reader (Phase 8) must recognize
+   and skip a corrupt record.
+6. Header or magic number: decide in light of FR-013 (Open questions). A version
+   field would let the reader handle future format changes, at the cost of one
+   record slot.
+7. `# SLOT` / `# SYNC` diagnostic lines (`:1068-1071`, `:643-647`): don't write
+   them in the flash build until the open question is answered. They are text,
+   and the file holds fixed-size `data_message_t` records only.
+
+**Risks:** This is the highest-risk phase: the data model changes from text
+appended to a growing file to a fixed-capacity binary file, and the write
+position has to be recovered at every boot. Step 3's native tests are what make
+it reviewable. A wrong end-of-data search either overwrites good data or skips
+space.
+
+### Phase 5 — Flash full (FR-015)
+
+**Goal:** When the next record doesn't fit, the node stops writing to flash,
+keeps sending over LoRa, and reports "flash full" in its status byte.
+**Satisfies:** FR-015, UC-001 (new alternate flow, Phase 1), FR-003 and NFR-005
+(context)
+
+Steps:
+1. A pure `record_fits(offset, record_size, file_size)` check in
+   `leaf_node_logic`, with native tests at the boundary.
+2. When the check fails, skip the flash write, set the flash-full bit, and leave
+   the LoRa send path untouched. The bit is persistent, like the boot-time bits
+   (`0x10`–`0x80`), not cleared by `clear_transient_status()`.
+3. On boot, Phase 4's recovery finds the file full and sets the bit again, so
+   the condition survives resets without any extra stored state.
+4. Choosing the bit: all 8 bits of `status` are in use
+   (`src/leaf_node.cc:230-242`). Open questions has the options. This step is
+   blocked until one is picked.
+
+**Risks:** Low once the bit is chosen. The main node treats `status` as opaque
+(confirmed 2026-10-29 in `HAST_lora_main/src/main-node.cc`), so nothing breaks,
+but a person reading status values must know which build a node runs if a bit's
+meaning differs between builds.
+
+### Phase 6 — Storage error constants and strings for both builds
+
+**Goal:** Storage-related status bits and error strings make sense in both
+builds; bit positions and the wire format don't change.
 **Satisfies:** FR-010
 
-Confirmed via `HAST_lora_main/src/main-node.cc`: the main node treats the leaf
-node's `status` byte as an opaque field (it has its own, unrelated
-`sd_card_status` for its own local SD logging) — no cross-repo coupling to these
-constant names or to the error strings `report_error_to_main_node()` sends, so
-this rename needs no corresponding change in `HAST_lora_main`.
+Steps:
+1. Rename the medium-specific constants (`SD_CARD_INIT_ERROR`,
+   `SD_CARD_WAKEUP_ERROR`, `SD_FILE_ENTRY_WRITE_ERROR`, `SD_BEGIN_FAIL`,
+   `SD_WRITE_HEADER_FAIL`, `SD_LOG_FILE_NAME_FAIL`) to medium-neutral names,
+   e.g. `STORAGE_INIT_ERROR`, keeping the values. Do the same for the
+   human-readable strings sent through `report_error_to_main_node()`.
+2. The flash build's write-error path reports what `SerialFlash` actually
+   exposes. It has no per-operation error code beyond `ready()`, so `write()`'s
+   short-count return is the signal.
+3. **Flag:** `plans/bugfix-sd-init-error-report-plan.md` (BUG-003, Fix Planned)
+   adds code keyed to `SD_CARD_INIT_ERROR` by name. Whichever lands second must
+   update the name. That isn't resolved here.
+
+**Risks:** Low. Naming only.
+
+### Phase 7 — Boot-time reader detection and data-transfer mode (FR-014)
+
+**Goal:** In the flash build, a reader connected at boot is detected and served,
+normal boot continues when there's no reader, and firmware upload works in both
+cases.
+**Satisfies:** FR-014, UC-002 (main flow 1–2, both upload/no-reader alternate
+flows), IC-003
 
 Steps:
-1. Rename the constants and the literal strings passed to
-   `report_error_to_main_node()` (e.g. `"SD_BEGIN_FAIL"` → `"FLASH_BEGIN_FAIL"`).
-2. **Flag:** `plans/bugfix-sd-init-error-report-plan.md` (BUG-003, Status: Draft,
-   not yet implemented) adds a call keyed off `SD_CARD_INIT_ERROR` by that exact
-   name. If this plan lands first, that bugfix plan needs to be re-read and its
-   constant name updated before it's implemented — not resolved here, out of
-   this plan's scope.
+1. In the flash build, start `SerialUSB` unconditionally in `setup()`. Today it's
+   started only under `SERIAL_DIAG` via `IO()`.
+2. During the existing `BOOT_SAFETY_DELAY` window (`:960`), which is already
+   awake with USB attached for upload safety, poll `SerialUSB` for a handshake
+   sequence from the reader instead of plain `yield()`ing. The window length is
+   FR-014's TBD (Open questions).
+3. On a valid handshake, enter data-transfer mode: stay awake, never call
+   `USBDevice.detach()` or `standbyMode()`, and serve the reader's commands
+   (Phase 8 defines them). What happens on exit is TBD (UC-002 step 5).
+4. With no handshake, continue exactly as today: `USBDevice.detach()` and then
+   `loop()`.
+5. **Upload safety:** the SAMD core's USB CDC resets into the bootloader when
+   the host opens the port at 1200 baud, which is what PlatformIO's upload does.
+   That works whenever USB is attached and the MCU isn't in standby, which holds
+   both in the detection window and in transfer mode. The handshake must not use
+   1200 baud. Verify on hardware: upload during the detection window, upload
+   during transfer mode, and upload after a normal boot (which needs the
+   existing reset/upload procedure, unchanged).
+6. Put the handshake parsing and command framing in `leaf_node_logic` with
+   native tests, including garbage and partial input. The protocol must let the
+   reader skip any non-protocol bytes, because `SERIAL_DIAG=1` builds print
+   `setup()` diagnostics on the same port.
 
-**Risks:** Low — naming only, no bit-layout change, no cross-repo change.
+**Risks:** Medium. Getting this wrong is how a node becomes impossible to
+reprogram. Hardware verification of step 5 is required before any field use.
 
-### Phase 6 — Remove the SD card dependency
+### Phase 8 — Desktop reader program (FR-013)
 
-**Goal:** Delete `SdFat`/`SD.*` usage entirely once Phases 1-5 are hardware-
-verified.
-**Satisfies:** FR-002, FR-009 (cleanup, no new capability)
+**Goal:** A desktop program that performs the UC-002 download and writes the
+records out.
+**Satisfies:** FR-013, UC-002 (main flow 3–4, postcondition "flash unchanged")
 
 Steps:
-1. Remove `greiman/SdFat@^2.1.2` from `platformio.ini`'s `lib_deps_external`
-   (also remove the two stray dead comment lines `; RTCZero` / `;SerialFlash`
-   directly below it while touching that block).
-2. Remove `#include "SdFat.h"`, the `SdFat sd;` singleton, and the now-dead
-   `SD_CS`/`SD_PWR` `#define`s from `src/leaf_node.cc`.
-3. Update/remove the now-inaccurate "RocketScream's built-in flash not used"
-   comment at `src/leaf_node.cc:795`.
+1. Location and language are TBD (Open questions). The likely options are a
+   `tools/reader/` directory in this repo, so it is versioned with the record
+   layout, or a separate repo.
+2. Protocol: the handshake (Phase 7), a request for the record count and the
+   records, and an end marker. Commands are read-only, and the reader never
+   erases (UC-002: erasing is a separate future program).
+3. Decode records by explicit byte offsets and endianness that match the target
+   layout (Phase 4 step 1), never by casting into a host struct. Host and target
+   padding can differ, which is exactly what the 28-byte caveat is about.
+4. Skip corrupt or torn records (Phase 4 step 5), and say how many were skipped.
+5. Write in FR-013's output format (TBD).
+6. Test decoding against fixture byte strings produced from the target layout.
 
-**Risks:** Low, mechanical — sequenced last deliberately, so Phases 2-5 can be
-built, reviewed, and hardware-tested independently with the SD path still
-present as a fallback if something in the flash path doesn't work during
-bring-up.
+**Risks:** Mostly unknowns: the output format, language and transfer-interruption
+behavior are all TBD.
+
+### Phase 9 — Hardware verification of both builds
+
+**Goal:** Both configurations work on real hardware, and the SD build hasn't
+regressed.
+**Satisfies:** ADR-001, FR-002, FR-009, FR-013, FR-014, FR-015
+
+Steps:
+1. SD build: a full wake cycle logs CSV, the debug log and `# SLOT`/`# SYNC`
+   lines as today.
+2. Flash build: records survive a reset (Phase 4 recovery), a small test-size
+   file fills and triggers FR-015, a reader download matches what was sent over
+   LoRa, and the three upload scenarios in Phase 7 step 5 all work.
+
+**Risks:** None beyond the bench time it takes.
 
 ## Open questions
 
-- **Max preallocated size per numbered data-log file, and the overflow
-  behavior** (Phase 3): no existing NFR sets a retention/capacity target to
-  derive this from. `docs/deep-dives/flash-sample-capacity.md` gives concrete
-  numbers to reason against — 28 bytes/record (naive struct dump), ~74,898
-  records for the *entire* 2 MiB chip, ~8.6 years at the hourly default — but
-  doesn't itself decide a per-file budget (vs. the numbered-rollover-per-boot
-  scheme splitting that budget across many smaller files). Options include a
-  generous fixed size with an auto-roll to the next numbered name when
-  exhausted, or treating exhaustion as a new persistent error state
-  (`SD_NO_MORE_NAMES`'s flash equivalent). Blocks Phase 3 step 6.
-- **Confirm `sizeof(data_message_t)` on the actual target compiler** (Phase 3):
-  the 28-byte figure was measured with host `g++ -std=c++14`
-  (`MessageType` landed as a 4-byte enum, giving 3 bytes of trailing struct
-  padding), not `arm-none-eabi-g++` — the compiler that actually builds
-  `env:zeroUSB`. Needs a `static_assert(sizeof(data_message_t) == N, ...)` or
-  a one-time `Serial.println(sizeof(data_message_t))` check against the real
-  target before `MAX_FILE_SIZE` sizing (above) is trusted. Blocks Phase 3
-  steps 3 and 6.
-- **Does the binary data log need a header/magic-number record at all**
-  (Phase 3 step 5)? Today's `"# Start Log\n"` text marker doesn't translate
-  to a fixed-record binary format. Not deciding here whether a reader can
-  simply assume "every file matching `DataNN.bin` is a sequence of raw
-  `data_message_t` dumps" with no in-file marker, or whether a small fixed
-  binary header is worth the added complexity. Blocks Phase 3 step 5.
-- **Cross-reset offset recovery for the debug log** (Phase 4): `SerialFlash`
-  doesn't track how much of a file was actually written versus its preallocated
-  capacity. Needs investigation into whether scanning for erased bytes is sound
-  for this chip, or whether a separate small persisted offset record is the
-  better approach. Blocks Phase 4 step 2.
-- **Exact onboard flash part number and wake-timing requirement** (Phase 2):
-  confirm against the RocketScream schematic/chip datasheet whether
-  `SerialFlash.wakeup()` needs any settle delay before the first transaction.
-  Blocks Phase 2 step 2's "no delay needed" assumption.
-- **Whether `SerialFlashChip::remove()` reclaims space for reuse** on this
-  chip/library version: if not, repeated file creation across many power
-  cycles over a >1yr/>2yr field deployment (NFR-001/NFR-002) could exhaust the
-  2 MB chip well before the device's service life ends. Needs checking against
-  `.pio/libdeps/zeroUSB/SerialFlash/SerialFlashChip.cpp` and/or the library's
-  own documentation before Phase 3 can be considered low-risk long-term.
-- **Requirement wording** (see table above): do you want the proposed FR-002/
-  FR-009/FR-010/UC-001 text as-is, different wording, or to run
-  `/new-requirement` separately instead of a direct edit? Blocks Phase 1.
+- **FR-014 detection-window length** (Phase 7 step 2). Reusing the existing
+  10 s `BOOT_SAFETY_DELAY` costs no extra awake time (IC-003). Longer means more
+  battery per boot. Blocks Phase 7.
+- **UC-002: is the reader started before or after the node is reset?** If after,
+  the reader can miss the detection window. Blocks the Phase 7 handshake design.
+- **UC-002 step 5 and interrupted transfers:** what the node does when a
+  transfer ends or is cut off: reboot, return to normal operation, or stay in
+  transfer mode until unplugged. Blocks Phase 7 step 3.
+- **FR-013: output format, language, and where the reader lives.** Blocks
+  Phase 8.
+- **Which status bit means "flash full"** (Phase 5 step 4). Options: (a) reuse
+  `0x10` (`SD_NO_MORE_NAMES`). It's already persistent, and the flash build has
+  no numbered-file rollover, but its meaning would then differ by build.
+  (b) Reassign another bit for both builds. (c) Widen `status`, which changes
+  the wire format and the main node. Blocks Phase 5.
+- **`# SLOT` / `# SYNC` diagnostic lines in the flash build** (Phase 4 step 7).
+  The node-time-slots work uses them to size guard bands (FR-011, NFR-006).
+  Options: (a) record them only in SD builds, which fits ADR-001's "SD is easier
+  during development"; (b) add tagged record types to the flash file. Note that
+  `data_message_t`'s `type` field is already a tag, so this is possible, but it
+  makes the reader and the file sizing more complex. Blocks Phase 4 step 7.
+- **Flash part number, exact capacity, and wake timing** (Phases 3 and 4). Read
+  `SerialFlash.readID()` / `capacity()` on the bench and check the datasheet.
+  This blocks the file size in Phase 4 step 2 and the delay in Phase 3 step 2.
+- **`sizeof(data_message_t)` on the target compiler** (Phase 4 step 1). Blocks
+  the file-size calculation and the reader's decoder.
+- **Header or magic-number record** (Phase 4 step 6). Now a reader-compatibility
+  question. Blocks Phase 4 step 6 and Phase 8 step 3.
+- **Requirement wording** (Phase 1). Blocks Phase 1.
+- Dropped from the earlier draft: "does `remove()` reclaim space" and
+  "cross-reset debug-log offset recovery". The flash build no longer creates
+  files repeatedly and has no debug log. Cross-reset recovery is still needed,
+  but for the data file, and Phase 4 step 3 covers it.
 
 ## Out of scope
 
-- Any change to `HAST_lora_main` — confirmed no coupling to the renamed
-  status-bit constants or error strings; its own SD-card-based local logging is
-  untouched.
-- A runtime or build-time choice between SD and flash (a dual-mode system) —
-  the feature as requested is a straight replacement; no requirement asks for
-  medium configurability, so none is introduced.
-- Implementing BUG-003's fix — flagged in Phase 5 as needing rework once this
-  plan lands, not implemented here.
-- Changing the `status` byte's bit positions or the data-packet wire format —
-  only C constant names and human-readable error strings change.
-- Adding a new NFR for local-storage retention/capacity — the gap is noted in
-  Open Questions, not filled with an invented target.
-- Enclosure/cable-gland redesign to take advantage of IC-007's secondary
-  benefit (no removable-media slot to seal) — noted as a possible follow-on,
-  not part of this plan.
+- **The erase program** (UC-002 mentions it; there's no FR yet). Phase 4 uses
+  `createErasable` so it can be built later without reformatting the chip.
+- **Removing the SD code path.** ADR-001 keeps it.
+- **A debug log in the flash build.** ADR-001 rules it out. Debug flash builds
+  use a hardware probe.
+- **Any change to `HAST_lora_main`.** The status byte stays 8 bits and opaque
+  there. Option (c) in Open questions would bring the main node into scope.
+- **Pinning `paulstoffregen/SerialFlash` to an exact version in
+  `platformio.ini`.** It's unpinned today, against CLAUDE.md's convention. That's
+  maintenance work, not FR work, so it belongs in a separate `/plan-task`.
+- **An NFR for local-storage retention or capacity.** The gap is noted, not
+  filled with an invented target.
+- **Enclosure changes (IC-007).**
 
 ## Work Log
 
@@ -389,3 +397,23 @@ two new open questions: confirming `sizeof(data_message_t)` on the actual
 `arm-none-eabi-g++` target (the 28-byte figure was host-compiler-measured) and
 whether the binary log needs any in-file header now that `"# Start Log"`'s text
 marker no longer applies.
+
+**2026-11-14 16:24** — /audit-plan @plans/flash-storage-plan.md
+Audit only, no changes. All 14 cited IDs exist, but the plan predated ADR-001,
+FR-013–015 and UC-002 and contradicted ADR-001 in five places: debug log moved
+to flash, `#if SD` replaced, SD code deleted, a build-time SD/flash choice
+declared out of scope, and per-boot numbered files. It also had no phases for
+FR-013/014/015. Recommended a full revision through `/plan-feature`.
+
+**2026-11-14 16:24** — /plan-feature revise @plans/flash-storage-plan.md against
+ADR-001, FR-013–015 and UC-002.
+Rewrote the plan around ADR-001: SD and flash builds selected by one flag, no
+debug log in the flash build (enforced with `#error`), one `createErasable`
+file whose write position is recovered at boot by binary search for the first
+erased record slot, and new phases for FR-015 (flash full), FR-014 (reader
+detection inside the existing 10 s `BOOT_SAFETY_DELAY` upload-safety window, so
+no extra awake time) and FR-013 (reader). Found from the code that the data log
+now also carries `# SLOT`/`# SYNC` text lines from the time-slots work, which
+ADR-001 didn't consider, and that all 8 status bits are taken. Both are open
+questions rather than decisions. Unpinned SerialFlash is flagged as a separate
+task.
