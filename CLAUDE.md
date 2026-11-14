@@ -128,6 +128,7 @@ one all happen on that item's branch.
 | `/fix-bug <description or BUG-###>` | Logs a bug (or resumes one), investigates root cause read-only, drafts a bugfix plan |
 | `/deep-dive <area or question>` | Read-only investigation of existing code; checks it against the requirement docs and saves findings |
 | `/new-requirement` | Interviews you to add a new FR / NFR / UC / IC entry with the next sequential ID |
+| `/new-decision [title]` | Interviews you to record an architecture/design decision as the next `ADR-###` in `DECISIONS.md` |
 | `/plan-task <description or TASK-###>` | Logs a maintenance/engineering task (or resumes one) and drafts a plan for it |
 | `/trace <ID>` | Reports everywhere an ID is referenced — docs, plans, code — and flags orphaned requirements |
 | `/audit-plan <plan file>` | Checks a plan's ID citations against the requirement docs; reports gaps and coverage, changes nothing |
