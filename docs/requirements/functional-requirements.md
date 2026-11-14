@@ -22,6 +22,9 @@ Priority: `Must` / `Should` / `Could` (MoSCoW). Status: `Proposed` / `Approved` 
 | FR-010 | Leaf node reports hardware/SD-card errors to the main node over LoRa when they occur | Should | UC-001 | Proposed |
 | FR-011 | Leaf node N (NODE_ADDRESS 1–15) performs its hourly LoRa exchange with the main node within a 5 s slot starting at minute N−1, second 0 of the hour (staggered schedule) | Should | UC-001 | Proposed |
 | FR-012 | Leaf node N (NODE_ADDRESS 1–15) performs its hourly LoRa exchange with the main node within a 5 s slot starting 5·(N−1) s after a common start time in the hour, so all 15 slots fall within one 75 s window (grouped schedule) | TBD | UC-001 | Proposed |
+| FR-013 | A desktop reader program, running on a laptop/desktop connected to the leaf node over USB, downloads the stored measurement records from the leaf node's flash and writes them out in a TBD output format (ADR-001) | Must | UC-002 | Proposed |
+| FR-014 | At boot, the leaf node detects a connected reader program within TBD seconds and enters a data-transfer mode; if no reader is detected it continues normal boot, and firmware upload via PlatformIO works in either case (ADR-001) | Must | UC-002 | Proposed |
+| FR-015 | When the flash data file is full, the leaf node stops writing records to flash, continues sending readings to the main node over LoRa, and sets a "flash full" bit in the status byte it sends (ADR-001) | Must | UC-001 | Proposed |
 
 <!-- Add new rows via /new-requirement, or by hand — keep the table format. Each
      requirement should be a single testable statement, not a paragraph. If it needs

@@ -50,5 +50,39 @@ IC-002, IC-003, IC-004, IC-005
 
 ---
 
+## UC-002 — Operator downloads stored measurements from a leaf node
+
+**Actor(s):** Operator (person with a laptop/desktop); Reader program (FR-013); Leaf
+node
+
+**Trigger:** Operator connects the leaf node to a laptop/desktop over USB and starts
+the reader program (TBD: whether the reader is started before or after the node is
+reset/powered)
+
+**Preconditions:** Leaf node is running a flash-storage build (ADR-001); node has
+either been brought in from the field or is being read on site with a laptop; reader
+program is installed on the computer
+
+**Main flow:**
+1. Leaf node boots and detects the reader program (FR-014)
+2. Leaf node enters data-transfer mode (FR-014)
+3. Reader program requests and receives the stored records from flash (FR-013)
+4. Reader program writes the records out in a TBD output format (FR-013)
+5. TBD: what the leaf node does after the transfer completes
+
+**Alternate / exception flows:**
+- No reader detected at boot → node continues normal boot (FR-014)
+- Operator uploads new firmware instead → upload proceeds normally (FR-014)
+- Transfer is interrupted (e.g. cable pulled) → TBD
+- Flash was full (FR-015) → records are downloaded as usual; erasing the flash is
+  done by a separate erase program, not the reader (no requirement yet)
+
+**Postconditions:** Operator has the records on the computer; flash contents are
+unchanged by the reader; leaf node state after transfer is TBD
+
+**Related requirements:** FR-013, FR-014, FR-015, IC-001, IC-003, IC-004, ADR-001
+
+---
+
 <!-- Copy the template above for each new use case. Sequential UC-### heading,
      same subsection order, so /trace can parse it. -->
