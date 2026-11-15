@@ -1,6 +1,6 @@
 # Plan: Onboard flash storage as a compile-time alternative to the SD card
 
-**Status:** Draft
+**Status:** In Progress (Phases 1–8 implemented 2026-11-14; Phase 9 partly verified 2026-11-15 — flash build hangs after the first standby wake, tracked as a separate bug)
 **Created:** 2026-10-29 (revised 2026-11-14 against ADR-001, FR-013–015, UC-002)
 
 ## Summary
@@ -10,7 +10,7 @@ pin 4, already wired and initialized-then-slept in `setup()` today) as a second
 local-storage medium, selected at compile time next to the existing SD card path
 (ADR-001). The SD build keeps its current behavior, including the SD debug log.
 The flash build stores each reading as a fixed-size binary record (a raw
-`data_message_t` dump, 28 bytes host-measured) in one preallocated file, has no
+`data_message_t` dump, 24 bytes on the target) in one preallocated file, has no
 debug log, and stops writing when the file is full while it keeps reporting over
 LoRa (FR-015). Reading the data back needs boot code that detects a desktop
 reader program without breaking firmware upload (FR-014), and the reader program
@@ -309,6 +309,64 @@ Steps:
 
 **Risks:** None beyond the bench time it takes.
 
+## Implementation notes (2026-11-14)
+
+What was built, and where it differs from the phases above:
+
+- **Record size is 24 bytes, not 28.** Measured with `arm-none-eabi-g++`:
+  `MessageType` is one byte on this target. Offsets: type 0, node 1, message 4,
+  time 8, battery 12, last_tx_duration 14, temp 16, humidity 18, status 20.
+  `leaf_node.cc` has `static_assert(sizeof(data_message_t) == 24)`. The data
+  file is 2,031,616 bytes, i.e. 84,650 slots (84,649 records), or about 9.7
+  years at hourly sampling. `docs/deep-dives/flash-sample-capacity.md` still
+  says 28 bytes and was not edited.
+- **The flash chip must be woken before `SerialFlash.begin()`.** A reset doesn't
+  power-cycle the chip, and every run ends with it in deep power-down, so
+  `begin()`'s ID read fails. `flash_log_init()` calls `begin()` (to set up CS),
+  then `wakeup()`, then `begin()` again. This wasn't in Phase 3.
+- **`SerialFlash` `sleep()`/`wakeup()` never end their SPI transaction.**
+  `flash_sleep()`/`flash_wakeup()` call `SPI.endTransaction()` afterwards, so
+  any RFM95 interrupt masking is lifted.
+- **The wake delay is 30 µs**, ten times the W25Q16JV's tRES1 of 3 µs as
+  recalled. It hasn't been checked against `docs/datasheets/W25Q16JV.pdf`,
+  because no PDF tool was available in the session.
+- **Header and magic number:** slot 0 holds `"HSTF"`, format version 1, slot
+  size, node address, then zeros. A non-erased slot 0 with a different header
+  sets `STORAGE_INIT_ERROR` and nothing is written.
+- **Write failures** are detected by reading the record back, because
+  `SerialFlashFile::write()` can't report them. A failure sets
+  `STORAGE_WRITE_ERROR` and is reported over LoRa (FR-010).
+- **Status bits (Phase 6):** `SD_*` constants were renamed to `STORAGE_*` with
+  the same values. `STORAGE_FULL` (`0x10`, formerly `SD_NO_MORE_NAMES`) means
+  "flash file full" in the flash build (FR-015), as decided in Open questions.
+  `bugfix-sd-init-error-report-plan.md` (BUG-003) still uses the old name
+  `SD_CARD_INIT_ERROR`.
+- **Reader detection (Phase 7):** the flash build listens for 10 s (the existing
+  `BOOT_SAFETY_DELAY`) and always starts `SerialUSB`. In transfer mode,
+  **unplugging** is detected by USB start-of-frame packets stopping, because a
+  physical unplug doesn't clear DTR. Unplugging calls `NVIC_SystemReset()`, so
+  the node reboots into normal operation. Closing the port keeps the node in
+  transfer mode, so another download can follow.
+- **`# SLOT` / `# SYNC` records** are written only in SD builds, as decided
+  on 2026-11-14.
+- **The SD-only functions** (`get_new_log_filename` … `wake_up_sd_card`) are now
+  inside `#if SD`, so the flash build doesn't compile them. The SD build is
+  unaffected: its firmware is the same size as before (64,856 bytes flash,
+  6,752 bytes RAM).
+- **The reader (Phase 8)** is `tools/reader/hast_reader.py` (Python 3,
+  pyserial). It writes CSV with a header row and the SD build's column
+  formatting, verifies the CRC-32, and skips slots whose type byte isn't
+  `data_message`.
+- **The build switch** is `-D LOG_STORAGE_FLASH=0|1` in
+  `[common_env_data]`. The flash build also needs `DEBUG_LOG=0`, which an
+  `#error` enforces.
+
+Verified off-hardware: `pio test -e native` (52 tests, 23 new), the reader's
+unit tests (11), both configurations build without new warnings, and
+`pio check` shows no new findings in the SD configuration. The flash
+configuration adds only `sample_time` unread, which applies to any
+`DEBUG_LOG=0` build. **Phase 9 (hardware) has not been done.**
+
 ## Open questions
 
 - **FR-014 detection-window length** (Phase 7 step 2). Reusing the existing
@@ -423,3 +481,28 @@ now also carries `# SLOT`/`# SYNC` text lines from the time-slots work, which
 ADR-001 didn't consider, and that all 8 status bits are taken. Both are open
 questions rather than decisions. Unpinned SerialFlash is flagged as a separate
 task.
+
+**2026-11-14 17:42** — Implement @plans/flash-storage-plan.md
+Applied the decisions recorded in Open questions and the four answered during
+this session (10 s detection window, CSV with a header row, SLOT/SYNC in SD
+builds only, datasheet moved to `docs/datasheets/`), including the approved
+Phase 1 wording and filling the FR-013, FR-014 and UC-002 TBDs. Implemented
+Phases 2–8. Measuring the struct with the target compiler gave 24 bytes, not
+28. Reading the SerialFlash source exposed two hazards the plan missed: the
+chip has to be woken before `begin()` after a reset, and `sleep()`/`wakeup()`
+leave an SPI transaction open. Both are handled. A physical unplug is detected
+from USB start-of-frame packets, because the DTR state survives an unplug.
+The SD build's firmware is the same size as before; native tests (52), reader
+tests (11) and both builds pass, and `pio check` shows no new SD findings.
+Phase 9 hardware verification is not done, and the 30 µs wake delay has not
+been checked against the datasheet.
+
+**2026-11-15 11:05** — yes to both (commit the flash-storage work without the
+debug edits; log the wake bug with /fix-bug on `jhrg/flash-wake-after-standby`)
+Bench testing (Phase 9, partial) showed the flash build hangs on the second
+cycle: after waking from standby the flash chip doesn't answer, and
+SerialFlash's busy-wait has no time limit. That is a bug against this
+implementation, so it gets its own BUG entry and branch, not more phases here.
+The reader downloaded 60 records end to end. The 3 µs wake time is now checked
+against the datasheet (Rev G). `platformio.ini` is committed with SD-build
+defaults; the bench settings stay local only.

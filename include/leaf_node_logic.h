@@ -26,9 +26,9 @@ time_t get_epoch(const char *date, const char *time);
 bool should_request_time(uint32_t message_count, uint32_t period);
 
 /// Clear the per-cycle error flags (the low nibble: RFM95_SEND_ERROR,
-/// RFM95_NO_REPLY, SD_FILE_ENTRY_WRITE_ERROR, SD_CARD_WAKEUP_ERROR) at the
+/// RFM95_NO_REPLY, STORAGE_WRITE_ERROR, STORAGE_WAKEUP_ERROR) at the
 /// start of a cycle, preserving the persistent boot-time error flags in the
-/// high nibble (SD_NO_MORE_NAMES, SD_CARD_INIT_ERROR, RFM95_INIT_ERROR,
+/// high nibble (STORAGE_FULL, STORAGE_INIT_ERROR, RFM95_INIT_ERROR,
 /// SHT_31_INIT_ERROR).
 uint8_t clear_transient_status(uint8_t status);
 
@@ -52,5 +52,105 @@ bool should_resync_time(uint32_t main_node_time, uint32_t local_time, int32_t *o
 /// USE_AREF_2V23 path). Returns 0 if n_samples <= 0 (no valid average, avoids a
 /// divide-by-zero) rather than an undefined/garbage reading.
 int adc_average_to_centivolts(long raw_sum, int n_samples);
+
+// ---------------------------------------------------------------------------
+// Flash data log bookkeeping (ADR-001, FR-002, FR-015). The flash build stores
+// one fixed-size binary record per reading in a single preallocated file. The
+// file is divided into equal "slots": slot 0 holds a header (magic number,
+// format version, slot size, node), slots 1..N-1 hold data records written in
+// order. Erased flash reads 0xFF, so the first all-0xFF slot marks the end of
+// the data.
+// ---------------------------------------------------------------------------
+
+/// Version of the on-flash record format, stored in the header slot. Bump it
+/// whenever the record layout changes so the reader can refuse old/new files.
+constexpr uint8_t FLASH_LOG_FORMAT_VERSION = 1;
+
+/// Size in bytes of the header's magic number ("HSTF").
+constexpr uint32_t FLASH_LOG_MAGIC_SIZE = 4;
+
+/// Minimum slot size that can hold the header (magic, version, slot size, node).
+constexpr uint32_t FLASH_LOG_HEADER_MIN = FLASH_LOG_MAGIC_SIZE + 3;
+
+/// Length in bytes to request for the data file: the whole chip less the first
+/// erase block, which SerialFlash uses for its directory. Both inputs in bytes;
+/// returns 0 if the chip is not larger than one block.
+uint32_t flash_log_file_length(uint32_t chip_capacity, uint32_t block_size);
+
+/// Number of whole slots of slot_size bytes in a file of file_length bytes
+/// (header slot included). Returns 0 if slot_size is 0.
+uint32_t flash_log_slot_count(uint32_t file_length, uint32_t slot_size);
+
+/// True if every one of the len bytes in buf is 0xFF (erased flash).
+bool slot_is_erased(const uint8_t *buf, uint32_t len);
+
+/// Binary search for the first erased slot in [first, count), assuming slots
+/// are written strictly in order (all used slots precede all erased ones).
+/// is_erased(slot, ctx) reports whether one slot is erased. Returns count if
+/// no slot in the range is erased (file full). A partly written (torn) slot is
+/// not erased, so it is treated as used and never overwritten.
+uint32_t find_first_erased_slot(uint32_t first, uint32_t count, bool (*is_erased)(uint32_t slot, void *ctx),
+                                void *ctx);
+
+/// True if a record of record_size bytes written at byte offset fits within a
+/// file of file_size bytes (FR-015's "is there room for one more").
+bool record_fits(uint32_t offset, uint32_t record_size, uint32_t file_size);
+
+/// Fill buf (slot_size bytes, slot_size >= FLASH_LOG_HEADER_MIN and <= 255)
+/// with the header: "HSTF", FLASH_LOG_FORMAT_VERSION, slot_size, node, then
+/// zeros. Returns false, leaving buf untouched, if slot_size is out of range.
+bool build_flash_log_header(uint8_t *buf, uint32_t slot_size, uint8_t node);
+
+/// True if buf (slot_size bytes) is a header this firmware wrote: matching
+/// magic, format version and slot size.
+bool check_flash_log_header(const uint8_t *buf, uint32_t slot_size);
+
+// ---------------------------------------------------------------------------
+// Reader protocol (FR-013, FR-014, UC-002). Line-oriented ASCII commands from
+// the desktop reader over USB serial, '\n' terminated ('\r' ignored):
+//   "HAST-READER 1" -> node replies "HAST-NODE 1 <node> <slot_size>
+//                      <slot_count> <records>\n" and enters transfer mode
+//   "DUMP"          -> node replies "DATA <nbytes>\n", then nbytes of raw
+//                      file bytes (header slot + used record slots), then
+//                      "END <crc32 as 8 hex digits>\n"
+// Anything else gets "ERR unknown command\n". Bytes that aren't part of a
+// complete line (e.g. SERIAL_DIAG output on the reader's side) are ignored.
+// ---------------------------------------------------------------------------
+
+/// Reader protocol version, sent in both handshake lines.
+constexpr uint8_t READER_PROTOCOL_VERSION = 1;
+
+/// Longest command line accepted, including the terminating NUL.
+constexpr uint32_t READER_LINE_MAX = 32;
+
+/// Fixed-size accumulator for one incoming command line (no allocation, IC-001).
+struct reader_line_t {
+    char buf[READER_LINE_MAX];
+    uint8_t len;
+    bool overflow;
+};
+
+/// Empty the accumulator.
+void reader_line_reset(reader_line_t *line);
+
+/// Add one received character. Returns true when c completes a line; the
+/// NUL-terminated line is then in line->buf and the caller must call
+/// reader_line_reset() after handling it. Over-long lines are discarded whole.
+bool reader_line_add(reader_line_t *line, char c);
+
+/// Commands the node understands in transfer mode.
+enum ReaderCommand : uint8_t { reader_cmd_unknown = 0, reader_cmd_hello, reader_cmd_dump };
+
+/// Classify one complete command line.
+ReaderCommand parse_reader_command(const char *line);
+
+/// Write the handshake reply line (with trailing '\n') into buf. Returns the
+/// snprintf result (characters that would have been written).
+int format_reader_hello_reply(char *buf, uint32_t size, uint8_t node, uint32_t slot_size, uint32_t slot_count,
+                              uint32_t records);
+
+/// Standard (zlib/PNG) CRC-32. Start with crc = 0 and feed data in any number
+/// of chunks; matches Python's zlib.crc32(data).
+uint32_t crc32_update(uint32_t crc, const uint8_t *data, uint32_t len);
 
 #endif

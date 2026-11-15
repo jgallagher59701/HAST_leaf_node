@@ -43,7 +43,25 @@
 #endif
 
 #ifndef LORA_ERROR_REPORT
-#define LORA_ERROR_REPORT 0 // Report hardware/SD-card errors to the main node over LoRa (FR-010)
+#define LORA_ERROR_REPORT 0 // Report hardware/local-storage errors to the main node over LoRa (FR-010)
+#endif
+
+// Local storage medium (ADR-001): 0 = SD card (CSV data log, debug log), 1 =
+// onboard 2 MB flash (binary data log, no debug log, desktop reader).
+#ifndef LOG_STORAGE_FLASH
+#define LOG_STORAGE_FLASH 0
+#endif
+
+#if LOG_STORAGE_FLASH
+#define SD 0
+#define FLASH_LOG 1
+#else
+#define SD 1
+#define FLASH_LOG 0
+#endif
+
+#if FLASH_LOG && DEBUG_LOG
+#error "The flash build has no debug log (ADR-001): set DEBUG_LOG=0 when LOG_STORAGE_FLASH=1"
 #endif
 
 #include "debug.h"
@@ -83,7 +101,7 @@ static_assert(NODE_ADDRESS >= 1 && NODE_ADDRESS <= MAX_LEAF_NODES
 
 #define TX_LED 1 // 1 == show the LED during operation, 0 == not
 #define SHT30D 1
-#define SD 1
+// SD / FLASH_LOG are set from LOG_STORAGE_FLASH above.
 #define SPI_SLEEP 1
 #define LORA 1
 
@@ -197,6 +215,20 @@ static_assert(NODE_ADDRESS >= 1 && NODE_ADDRESS <= MAX_LEAF_NODES
 
 #define BOOT_SAFETY_DELAY 10000  // 10s
 
+// Flash build: how long setup() listens on USB for the desktop reader's
+// handshake (FR-014). It runs inside the existing BOOT_SAFETY_DELAY upload
+// window, so it adds no awake time to a boot.
+#define READER_DETECT_WINDOW BOOT_SAFETY_DELAY // ms
+
+// Flash build: the single preallocated data file (ADR-001, FR-002).
+#define FLASH_LOG_FILE_NAME "data.bin"
+// W25Q16JV release-from-power-down time (tRES1) is 3 us max (datasheet Rev G,
+// AC Electrical Characteristics). Use a 10x margin; the cost is negligible.
+#define FLASH_WAKEUP_DELAY_US 30
+// Transfer mode: if no USB start-of-frame is seen for this long, the cable has
+// been unplugged and the node reboots into normal operation (UC-002).
+#define USB_UNPLUGGED_MS 500
+
 #define WAIT_AVAILABLE 5000   // ms to wait for reply from main node
 #define SD_POWER_ON_DELAY 200 // ms
 
@@ -216,11 +248,11 @@ static_assert(NODE_ADDRESS >= 1 && NODE_ADDRESS <= MAX_LEAF_NODES
 // then the node boot will continue. The node status will also be set to include
 // some boot error information (see the codes below).
 #define SHT31_BEGIN_FAIL 2
-#define SD_BEGIN_FAIL 3
-#define SD_WRITE_HEADER_FAIL 4
+#define STORAGE_BEGIN_FAIL 3
+#define STORAGE_WRITE_HEADER_FAIL 4
 #define RFM95_INIT_FAIL 5
 #define RFM95_SET_FREQ_FAIL 6
-#define SD_LOG_FILE_NAME_FAIL 7
+#define STORAGE_LOG_FILE_NAME_FAIL 7
 
 #define ERROR_TIMES 3
 
@@ -232,12 +264,15 @@ static_assert(NODE_ADDRESS >= 1 && NODE_ADDRESS <= MAX_LEAF_NODES
 // These errors are reset on every iteration of loop()
 #define RFM95_SEND_ERROR 0x01
 #define RFM95_NO_REPLY 0x02
-#define SD_FILE_ENTRY_WRITE_ERROR 0x04
-#define SD_CARD_WAKEUP_ERROR 0x08
+#define STORAGE_WRITE_ERROR 0x04
+#define STORAGE_WAKEUP_ERROR 0x08
 
-// These codes indicate errors at boot time. They are persistent.
-#define SD_NO_MORE_NAMES 0x10 // means it will use "Data99.csv"
-#define SD_CARD_INIT_ERROR 0x20
+// These codes are persistent (not cleared by clear_transient_status()).
+// STORAGE_FULL: local storage is out of room. SD build - all 100 DataNN.csv
+// names are used, so "Data99.csv" is reused. Flash build - the data file is
+// full, so readings are no longer stored locally but are still sent (FR-015).
+#define STORAGE_FULL 0x10
+#define STORAGE_INIT_ERROR 0x20
 #define RFM95_INIT_ERROR 0x40
 #define SHT_31_INIT_ERROR 0x80
 
@@ -260,6 +295,36 @@ Adafruit_SHT31 sht30d = Adafruit_SHT31();
 SdFat sd; // File system object.
 
 uint8_t status = STATUS_OK;
+
+// The on-flash record is a raw dump of data_message_t, so its size and layout
+// are the file format (format version FLASH_LOG_FORMAT_VERSION) that
+// tools/reader decodes. On this target MessageType is one byte, giving 24
+// bytes; the 28 bytes in docs/deep-dives/flash-sample-capacity.md were
+// measured with the host compiler.
+static_assert(sizeof(data_message_t) == 24,
+              "data_message_t layout changed: bump FLASH_LOG_FORMAT_VERSION and update tools/reader");
+
+
+/// Debugging output - set the state of unused GPIOs to track progress
+void init_state_pins() {
+    pinMode(STATE_1, OUTPUT);
+    pinMode(STATE_2, OUTPUT);
+    pinMode(STATE_3, OUTPUT);
+    pinMode(STATE_4, OUTPUT);
+    pinMode(STATE_5, OUTPUT);
+}
+
+void clear_state_pins() {
+    digitalWrite(STATE_1, LOW);
+    digitalWrite(STATE_2, LOW);
+    digitalWrite(STATE_3, LOW);
+    digitalWrite(STATE_4, LOW);
+    digitalWrite(STATE_5, LOW);
+}
+
+void set_state_pin(unsigned int pin) {
+    digitalWrite(pin, HIGH);
+}
 
 /** 
  * @brief Call back for the sleep alarm
@@ -303,6 +368,10 @@ void yield(unsigned long ms_delay) {
 // get_epoch() (parses __DATE__/__TIME__ into a unix epoch) moved to
 // leaf_node_logic.cc - no Arduino dependency, TASK-001.
 
+#if SD
+// SD card data/debug log. Compiled only into the SD build (ADR-001); the flash
+// build's equivalents are under #if FLASH_LOG below.
+
 /// Use get_log_filename() and get_new_log_filename()
 char file_name[13] = FILE_BASE_NAME "00.csv";
 
@@ -326,13 +395,13 @@ get_new_log_filename() {
 
     // Find an unused file name.
     if (BASE_NAME_SIZE > 6) {
-        blink(STATUS_LED, SD_LOG_FILE_NAME_FAIL, ERROR_TIMES);
+        blink(STATUS_LED, STORAGE_LOG_FILE_NAME_FAIL, ERROR_TIMES);
     }
 
     // Look for a BASE_NAME00.csv. if all are taken return BASE_NAME99.csv
     while (sd.exists(file_name)) {
         if (!bump_log_file_name(file_name, BASE_NAME_SIZE)) {
-            status |= SD_NO_MORE_NAMES;
+            status |= STORAGE_FULL;
             break;
         }
     }
@@ -355,7 +424,7 @@ get_log_filename() {
 */
 void write_header(const char *file_name) {
 #if SD
-    if (status & SD_CARD_INIT_ERROR) {
+    if (status & STORAGE_INIT_ERROR) {
         return;
     }
 
@@ -368,13 +437,13 @@ void write_header(const char *file_name) {
         // getWriteError returns true if there was an error writing OR
         // if the file has been closed (which is not an error...)
         if (file.getWriteError())
-            status |= SD_FILE_ENTRY_WRITE_ERROR;
+            status |= STORAGE_WRITE_ERROR;
         file.close();
     } else {
-        status |= SD_FILE_ENTRY_WRITE_ERROR;
+        status |= STORAGE_WRITE_ERROR;
     }
 
-    if (status & SD_FILE_ENTRY_WRITE_ERROR) {
+    if (status & STORAGE_WRITE_ERROR) {
         char error_info[256];
         int error = sd.sdErrorCode();
         snprintf(error_info, 256, "SD Card error: 0x%02x, node status: 0x%02x.", error, status);
@@ -382,7 +451,7 @@ void write_header(const char *file_name) {
         IO(Serial.println(F("Couldn't write file header")));
         IO(Serial.println(error_info));
 
-        blink(STATUS_LED, SD_WRITE_HEADER_FAIL, ERROR_TIMES);
+        blink(STATUS_LED, STORAGE_WRITE_HEADER_FAIL, ERROR_TIMES);
     }
 
     // enable interrupts
@@ -398,7 +467,7 @@ void write_header(const char *file_name) {
 */
 void log_data(const char *file_name, const char *data) {
 #if SD
-    if (status & SD_CARD_INIT_ERROR) {
+    if (status & STORAGE_INIT_ERROR) {
         return;
     }
 
@@ -412,13 +481,13 @@ void log_data(const char *file_name, const char *data) {
         // getWriteError returns true if there was an error writing OR
         // if the file has been closed (which is not an error...)
         if (file.getWriteError())
-            status |= SD_FILE_ENTRY_WRITE_ERROR;
+            status |= STORAGE_WRITE_ERROR;
         file.close();
     } else {
-        status |= SD_FILE_ENTRY_WRITE_ERROR;
+        status |= STORAGE_WRITE_ERROR;
     }
 
-    if (status & SD_FILE_ENTRY_WRITE_ERROR) {
+    if (status & STORAGE_WRITE_ERROR) {
         char error_info[256];
         int error = sd.sdErrorCode();
         snprintf(error_info, 256, "SD Card error: 0x%02x, node status: 0x%02x.", error, status);
@@ -451,7 +520,268 @@ void debug_log(const char *msg) {
 
     log_data(DEBUG_LOG_FILE_NAME, line);
 }
+#endif // SD
 
+#if FLASH_LOG
+// ---------------------------------------------------------------------------
+// Flash data log - hardware adapter (ADR-001, FR-002, FR-015). The bookkeeping
+// (slot math, end-of-data search, header) is in leaf_node_logic.cc.
+// ---------------------------------------------------------------------------
+
+SerialFlashFile flash_file;
+uint32_t flash_slot_count = 0; // slots in the data file, header slot included
+uint32_t flash_next_slot = 0;  // next slot to write; 1 + number of records stored
+
+/**
+ * @brief Wake the flash chip from deep power-down
+ * @note Call after SerialFlash.begin() has configured the CS pin, with SPI running.
+ */
+void flash_wakeup() {
+    SerialFlash.wakeup();
+    // SerialFlash's wakeup()/sleep() begin an SPI transaction but never end it.
+    // Close it so any interrupt masking that beginTransaction() applied for
+    // the RFM95 (RadioHead registers usingInterrupt) is lifted again.
+    SPI.endTransaction();
+    delayMicroseconds(FLASH_WAKEUP_DELAY_US);
+}
+
+/**
+ * @brief Finish any pending flash program/erase, then put the chip in deep power-down
+ */
+void flash_sleep() {
+    SerialFlash.wait();
+    SerialFlash.sleep();
+    SPI.endTransaction(); // see flash_wakeup()
+}
+
+/// find_first_erased_slot() callback: read one slot of the data file.
+static bool flash_slot_erased(uint32_t slot, void *ctx) {
+    (void)ctx;
+    uint8_t buf[DATA_MESSAGE_SIZE];
+    flash_file.seek(slot * DATA_MESSAGE_SIZE);
+    flash_file.read(buf, sizeof(buf));
+    return slot_is_erased(buf, sizeof(buf));
+}
+
+/// Record a flash init failure: blink code, persistent status bit.
+static void flash_init_failed(const char *why, int blink_code) {
+    IO(Serial.println(why));
+    (void)why;
+    blink(STATUS_LED, blink_code, ERROR_TIMES);
+    digitalWrite(STATUS_LED, HIGH);
+    status |= STORAGE_INIT_ERROR;
+}
+
+/**
+ * @brief Open the flash data file (creating it on first boot) and find the end of the data
+ *
+ * Sets STORAGE_INIT_ERROR on failure, and STORAGE_FULL if the file is already
+ * full (FR-015). Call from setup(), before the RFM95 is initialized.
+ */
+void flash_log_init() {
+    // A reset doesn't power-cycle the flash chip, so it can still be in deep
+    // power-down from the previous run. begin() configures the CS pin (its ID
+    // read may fail while the chip sleeps); wake the chip, then begin() again.
+    SerialFlash.begin(FLASH_CS);
+    flash_wakeup();
+    if (!SerialFlash.begin(FLASH_CS)) {
+        flash_init_failed("Couldn't init the flash chip", STORAGE_BEGIN_FAIL);
+        return;
+    }
+
+    if (!SerialFlash.exists(FLASH_LOG_FILE_NAME)) {
+        uint8_t id[5];
+        SerialFlash.readID(id);
+        uint32_t length = flash_log_file_length(SerialFlash.capacity(id), SerialFlash.blockSize());
+        // Erasable (block-aligned) so a future erase program can clear just
+        // this file (UC-002).
+        if (length == 0 || !SerialFlash.createErasable(FLASH_LOG_FILE_NAME, length)) {
+            flash_init_failed("Couldn't create the flash data file", STORAGE_BEGIN_FAIL);
+            return;
+        }
+    }
+
+    flash_file = SerialFlash.open(FLASH_LOG_FILE_NAME);
+    if (!flash_file) {
+        flash_init_failed("Couldn't open the flash data file", STORAGE_BEGIN_FAIL);
+        return;
+    }
+    flash_slot_count = flash_log_slot_count(flash_file.size(), DATA_MESSAGE_SIZE);
+
+    // Slot 0 is the header. It's still erased if this is the first boot, or if
+    // power was lost between creating the file and writing the header.
+    uint8_t header[DATA_MESSAGE_SIZE];
+    flash_file.seek(0);
+    flash_file.read(header, sizeof(header));
+    if (slot_is_erased(header, sizeof(header))) {
+        build_flash_log_header(header, sizeof(header), NODE_ADDRESS);
+        flash_file.seek(0);
+        flash_file.write(header, sizeof(header));
+    } else if (!check_flash_log_header(header, sizeof(header))) {
+        // Written by firmware with a different record format; don't append to it.
+        flash_init_failed("Flash data file has a different format", STORAGE_WRITE_HEADER_FAIL);
+        return;
+    }
+
+    flash_next_slot = find_first_erased_slot(1, flash_slot_count, flash_slot_erased, nullptr);
+    if (!record_fits(flash_next_slot * DATA_MESSAGE_SIZE, DATA_MESSAGE_SIZE, flash_slot_count * DATA_MESSAGE_SIZE))
+        status |= STORAGE_FULL; // FR-015, survives resets because the file stays full
+}
+
+/**
+ * @brief Append one reading to the flash data file (FR-002)
+ *
+ * When the file is full, sets STORAGE_FULL and returns without writing; the
+ * caller keeps sending readings over LoRa (FR-015). A write that doesn't read
+ * back correctly sets STORAGE_WRITE_ERROR and is reported to the main node
+ * (FR-010).
+ * @param data The reading, stored as a raw data_message_t dump
+ */
+void flash_log_record(const data_message_t *data) {
+    if (status & STORAGE_INIT_ERROR)
+        return;
+
+    uint32_t offset = flash_next_slot * DATA_MESSAGE_SIZE;
+    if (!record_fits(offset, DATA_MESSAGE_SIZE, flash_slot_count * DATA_MESSAGE_SIZE)) {
+        status |= STORAGE_FULL;
+        return;
+    }
+
+    flash_file.seek(offset);
+    flash_file.write(data, DATA_MESSAGE_SIZE);
+
+    // Always move on: even a failed program leaves the slot non-erased, and
+    // flash can't be reprogrammed without an erase.
+    ++flash_next_slot;
+
+    // SerialFlashFile::write() can't report a failed program, so read it back.
+    uint8_t check[DATA_MESSAGE_SIZE];
+    flash_file.seek(offset);
+    flash_file.read(check, sizeof(check));
+    if (memcmp(check, data, DATA_MESSAGE_SIZE) != 0) {
+        status |= STORAGE_WRITE_ERROR;
+        char error_info[64];
+        snprintf(error_info, sizeof(error_info), "Flash write error, slot %lu, node status: 0x%02x.",
+                 (unsigned long)(flash_next_slot - 1), status);
+        report_error_to_main_node(error_info, MAIN_NODE_ADDRESS);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reader detection and data-transfer mode (FR-013, FR-014, UC-002). The
+// command parsing and CRC are in leaf_node_logic.cc.
+// ---------------------------------------------------------------------------
+
+/**
+ * @brief True while a USB host is sending start-of-frame packets (one per ms)
+ *
+ * A physical unplug doesn't clear the CDC DTR state, so this is the reliable
+ * "cable still connected" test. Takes ~2 ms.
+ */
+bool usb_host_present() {
+    uint16_t frame = USB->DEVICE.FNUM.bit.FNUM;
+    delay(2);
+    return frame != USB->DEVICE.FNUM.bit.FNUM;
+}
+
+/// Send the handshake reply: protocol version, node, slot size/count, records stored.
+void reader_send_hello() {
+    char reply[64];
+    uint32_t records = flash_next_slot > 0 ? flash_next_slot - 1 : 0;
+    format_reader_hello_reply(reply, sizeof(reply), NODE_ADDRESS, DATA_MESSAGE_SIZE, flash_slot_count, records);
+    Serial.print(reply);
+}
+
+/// Send the header slot and every stored record, framed by DATA/END lines with a CRC-32.
+void reader_send_dump() {
+    if (status & STORAGE_INIT_ERROR) {
+        Serial.print("ERR flash not available\n");
+        return;
+    }
+
+    uint32_t nbytes = flash_next_slot * DATA_MESSAGE_SIZE;
+    char line[32];
+    snprintf(line, sizeof(line), "DATA %lu\n", (unsigned long)nbytes);
+    Serial.print(line);
+
+    uint8_t buf[10 * DATA_MESSAGE_SIZE];
+    uint32_t crc = 0;
+    for (uint32_t offset = 0; offset < nbytes;) {
+        uint32_t n = nbytes - offset < sizeof(buf) ? nbytes - offset : sizeof(buf);
+        flash_file.seek(offset);
+        flash_file.read(buf, n);
+        crc = crc32_update(crc, buf, n);
+        Serial.write(buf, n);
+        offset += n;
+    }
+
+    snprintf(line, sizeof(line), "END %08lx\n", (unsigned long)crc);
+    Serial.print(line);
+}
+
+/**
+ * @brief Listen on USB serial for the reader's handshake line (FR-014)
+ * @param window_ms How long to listen
+ * @return true if "HAST-READER 1" arrived in time
+ */
+bool reader_detected(unsigned long window_ms) {
+    reader_line_t line;
+    reader_line_reset(&line);
+    unsigned long start = millis();
+    while (millis() - start < window_ms) {
+        while (Serial.available() > 0) {
+            if (reader_line_add(&line, (char)Serial.read())) {
+                if (parse_reader_command(line.buf) == reader_cmd_hello)
+                    return true;
+                reader_line_reset(&line);
+            }
+        }
+        yield(10);
+    }
+    return false;
+}
+
+/**
+ * @brief Data-transfer mode: answer reader commands until the cable is unplugged
+ *
+ * Never returns. USB stays attached and the MCU never enters standby, so a
+ * firmware upload (1200-baud reset) still works here. Closing the port leaves
+ * the node in transfer mode for another download; unplugging reboots it into
+ * normal operation (UC-002).
+ */
+[[noreturn]] void serve_reader() {
+    reader_send_hello();
+
+    reader_line_t line;
+    reader_line_reset(&line);
+    unsigned long last_frame_seen = millis();
+    for (;;) {
+        if (usb_host_present())
+            last_frame_seen = millis();
+        else if (millis() - last_frame_seen > USB_UNPLUGGED_MS)
+            NVIC_SystemReset();
+
+        while (Serial.available() > 0) {
+            if (reader_line_add(&line, (char)Serial.read())) {
+                switch (parse_reader_command(line.buf)) {
+                    case reader_cmd_hello:
+                        reader_send_hello();
+                        break;
+                    case reader_cmd_dump:
+                        reader_send_dump();
+                        break;
+                    default:
+                        Serial.print("ERR unknown command\n");
+                        break;
+                }
+                reader_line_reset(&line);
+            }
+        }
+    }
+}
+#endif // FLASH_LOG
+
+#if SD
 /**
  * @brief Shutdown the SD card by cutting power
  * 
@@ -489,11 +819,12 @@ void wake_up_sd_card() {
     // OR, maybe we should try if it was a transient problem? Probably
     // a problem at boot time is real and should not be ignored. jhrg 9/25/21
     if (!sd.begin(SD_CS)) {
-        status |= SD_CARD_WAKEUP_ERROR;
+        status |= STORAGE_WAKEUP_ERROR;
     }
 
     // See above. interrupts();
 }
+#endif // SD
 
 void send_message(uint8_t *data, uint8_t to, uint32_t size) {
 #if LORA
@@ -638,13 +969,19 @@ void update_time(uint32_t main_node_time) {
                  (unsigned long)main_node_time, (unsigned long)local_time, (long)delta_time);
         debug_log(msg));
 
+#if SD
     // Drift record, always written to the SD data log (not just the debug log),
     // "#"-prefixed like the phase 3 slot-use record so a reader skipping comment
-    // lines sees only data rows.
+    // lines sees only data rows. SD build only: the flash data file holds
+    // fixed-size data records, and drift studies run on SD builds (ADR-001).
     char sync_msg[96];
     snprintf(sync_msg, sizeof(sync_msg), "# SYNC, %lu, %lu, %ld, %lu, %d", (unsigned long)main_node_time,
              (unsigned long)local_time, (long)delta_time, (unsigned long)since_last_sync_s, get_temperature());
     log_data(get_log_filename(), sync_msg);
+#else
+    (void)delta_time;
+    (void)since_last_sync_s;
+#endif
 
     last_sync_main_time = main_node_time;
     have_prior_sync = true;
@@ -699,6 +1036,10 @@ void sleep_node() {
     shutdown_sd_card();
 #endif
 
+#if FLASH_LOG
+    flash_sleep(); // needs SPI, so before SPI.end()
+#endif
+
 #if SPI_SLEEP
     SPI.end();
 #endif
@@ -736,6 +1077,10 @@ void sleep_node() {
     wake_up_sd_card();
 #endif
 
+#if FLASH_LOG
+    flash_wakeup();
+#endif
+
     // Symmetric with the shutdown message above: only safe to log once SPI is
     // back and wake_up_sd_card() has re-initialized the card. jhrg 9/21/26
 #if SD || SPI_SLEEP
@@ -745,27 +1090,6 @@ void sleep_node() {
 #if TX_LED
     digitalWrite(STATUS_LED, HIGH);
 #endif
-}
-
-/// Debugging output - set the state of unused GPIOs to track progress
-void init_state_pins() {
-    pinMode(STATE_1, OUTPUT);
-    pinMode(STATE_2, OUTPUT);
-    pinMode(STATE_3, OUTPUT);
-    pinMode(STATE_4, OUTPUT);
-    pinMode(STATE_5, OUTPUT);
-}
-
-void clear_state_pins() {
-    digitalWrite(STATE_1, LOW);
-    digitalWrite(STATE_2, LOW);
-    digitalWrite(STATE_3, LOW);
-    digitalWrite(STATE_4, LOW);
-    digitalWrite(STATE_5, LOW);
-}
-
-void set_state_pin(unsigned int pin) {
-    digitalWrite(pin, HIGH);
 }
 
 void setup() {
@@ -792,14 +1116,21 @@ void setup() {
     // Configure the ADC
     get_battery_voltage_setup();
 
-    // RocketScream's built-in flash not used
+#if SD
+    // The SD build doesn't use RocketScream's built-in flash; put it in deep
+    // power-down. (The flash build starts it in flash_log_init() below.)
     SerialFlash.begin(FLASH_CS);
     SerialFlash.sleep();
     // digitalWrite(FLASH_CS, HIGH); // deselect
+#endif
 
     // SD card power control (low-side switching)
     pinMode(SD_PWR, OUTPUT);
+#if SD
     digitalWrite(SD_PWR, HIGH); // Power on the card
+#else
+    digitalWrite(SD_PWR, LOW); // Flash build: keep any fitted SD card unpowered (ADR-001)
+#endif
 
     // SPI bus control. Deselect both devices explicitly rather than relying
     // on the DOUT bit carried over from the INPUT_PULLUP pass above - each
@@ -810,8 +1141,16 @@ void setup() {
     digitalWrite(SD_CS, HIGH);
     pinMode(RFM95_CS, OUTPUT);
     digitalWrite(RFM95_CS, HIGH);
+#if FLASH_LOG
+    pinMode(FLASH_CS, OUTPUT);
+    digitalWrite(FLASH_CS, HIGH);
+#endif
 
-    // Only start the Serial interface when SERIAL_DIAG is 1
+    // Only start the Serial interface when SERIAL_DIAG is 1 - except in the
+    // flash build, which always needs it to hear the reader's handshake (FR-014).
+#if FLASH_LOG && !SERIAL_DIAG
+    Serial.begin(115200);
+#endif
     IO(Serial.begin(115200));
     int tries = 0;
     // Wait for serial port to be available
@@ -854,6 +1193,16 @@ void setup() {
 
     // Not disabling interrupts here since the RFM 95 is not yet running
 
+#if FLASH_LOG
+    IO(Serial.print(F("Initializing flash data log... ")));
+    flash_log_init();
+    IO(Serial.print(F("next slot "));
+       Serial.print(flash_next_slot);
+       Serial.print(F(" of "));
+       Serial.print(flash_slot_count);
+       Serial.println(F(" Done.")));
+#endif
+
 #if SD
     // Initialize the SD card
     IO(Serial.print(F("Initializing SD card... ")));
@@ -861,9 +1210,9 @@ void setup() {
 
     if (!sd.begin(SD_CS)) {
         IO(Serial.println(F("Couldn't init the SD Card")));
-        blink(STATUS_LED, SD_BEGIN_FAIL, ERROR_TIMES);
+        blink(STATUS_LED, STORAGE_BEGIN_FAIL, ERROR_TIMES);
         digitalWrite(STATUS_LED, HIGH);
-        status |= SD_CARD_INIT_ERROR;
+        status |= STORAGE_INIT_ERROR;
     } else {
         const char *file_name = get_new_log_filename();
         IO(Serial.print(file_name));
@@ -880,7 +1229,7 @@ void setup() {
 
     if (!rf95_manager.init()) {
         IO(Serial.println(F("LoRa init failed.")));
-        // SD is confirmed working by this point in setup(), unlike SD_BEGIN_FAIL. jhrg 9/21/26
+        // SD is confirmed working by this point in setup(), unlike STORAGE_BEGIN_FAIL. jhrg 9/21/26
         IO_LOG(debug_log("LoRa init failed."));
         error_blink(STATUS_LED, RFM95_INIT_FAIL);
         digitalWrite(STATUS_LED, HIGH);
@@ -957,7 +1306,15 @@ void setup() {
     // code. Add a 10s delay here so a coordinated reset/upload will work.
     //
     // 'tries' is the number of times the code tries to init the USB serial object.
+#if FLASH_LOG
+    // Flash build: spend the same window listening for the desktop reader
+    // (FR-014). If it's there, stay in data-transfer mode; serve_reader()
+    // never returns (it reboots when the cable is unplugged).
+    if (reader_detected(max(0, READER_DETECT_WINDOW - tries * SERIAL_CONNECT_INTERVAL)))
+        serve_reader();
+#else
     yield(max(0, BOOT_SAFETY_DELAY - tries * SERIAL_CONNECT_INTERVAL));
+#endif
 
 #if STANDBY_MODE  // !SERIAL_DIAG jhrg 6/17/23
     // Once past setup(), the USB cannot be used unless SERIAL_DIAG is on. Then it must
@@ -1055,8 +1412,15 @@ void loop() {
 set_state_pin(STATE_4);
     IO_LOG(debug_log("STATE 4"));
 
-    // SD write happens last, after both LoRa exchanges (phase 3 step 1), so a
-    // deferred time request doesn't change what gets logged for this cycle.
+    // Local storage write happens last, after both LoRa exchanges (phase 3
+    // step 1), so a deferred time request doesn't change what gets logged for
+    // this cycle.
+#if FLASH_LOG
+    flash_log_record(&data); // FR-002; skipped, with STORAGE_FULL set, when full (FR-015)
+    // No slot-use record in the flash build (see update_time()'s SYNC record).
+    (void)wake_time_ms;
+    (void)time_request_deferred;
+#else
     log_data(get_log_filename(), data_message_to_string(&data, false));
 
     // Slot-use record (phase 3 step 4): elapsed ms this cycle and whether the
@@ -1069,6 +1433,7 @@ set_state_pin(STATE_4);
     snprintf(slot_msg, sizeof(slot_msg), "# SLOT, %u, %lu, %lu, %d", (unsigned int)NODE_ADDRESS, message,
              (unsigned long)(millis() - wake_time_ms), time_request_deferred ? 1 : 0);
     log_data(get_log_filename(), slot_msg);
+#endif
 
     sleep_node();
 
