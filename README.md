@@ -104,13 +104,10 @@ condition can be set at once:
 |---|---|---|
 | `0x01` | `RFM95_SEND_ERROR` — LoRa transmit failed | No — cleared each loop |
 | `0x02` | `RFM95_NO_REPLY` — main node didn't acknowledge | No — cleared each loop |
-| `0x04` | `SD_FILE_ENTRY_WRITE_ERROR` — couldn't append this reading to the SD log | No — cleared each loop |
-| `0x08` | `SD_CARD_WAKEUP_ERROR` — SD card didn't come back after waking from standby | No — cleared each loop |
-| `0x08` | `FLASH_WAKE_FAILED` – The Flash memory did not wake up from standby | No – cleared for each loop |
-| `0x04` | `FLASH_WRITE_TIMEOUT` – The Flash memory write timed out | No – cleared for each loop |
-
-| `0x10` | `SD_NO_MORE_NAMES` — ran out of `DataNN.csv` names; logging to `Data99.csv` | Yes — set once at boot |
-| `0x20` | `SD_CARD_INIT_ERROR` — SD card failed to initialize at boot | Yes — set once at boot |
+| `0x04` | `STORAGE_WRITE_ERROR` — this reading wasn't stored. SD build: couldn't append it to the log. Flash build: the write failed or timed out, or the chip isn't answering | No — cleared each loop |
+| `0x08` | `STORAGE_WAKEUP_ERROR` — local storage didn't come back after waking from standby. SD build: the SD card. Flash build: the flash chip didn't answer after 3 wake attempts | No — cleared each loop |
+| `0x10` | `STORAGE_FULL` — local storage is out of room. SD build: ran out of `DataNN.csv` names, logging to `Data99.csv`. Flash build: the data file is full; readings are still sent but not stored (FR-015) | Yes — set once it happens |
+| `0x20` | `STORAGE_INIT_ERROR` — local storage (SD card or flash) failed to initialize at boot | Yes — set once at boot |
 | `0x40` | `RFM95_INIT_ERROR` — LoRa radio failed to initialize at boot | Yes — set once at boot |
 | `0x80` | `SHT_31_INIT_ERROR` — temperature/humidity sensor failed to initialize at boot | Yes — set once at boot |
 
