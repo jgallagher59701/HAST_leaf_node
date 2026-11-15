@@ -268,6 +268,77 @@ plan's Verification section item 5 (hardware check) marked done.
 
 ---
 
+## BUG-005 — Flash build hangs on the second cycle: flash chip doesn't answer after waking from standby
+
+**Severity:** Critical
+**Status:** Fix Planned
+**Reported:** 2026-11-15
+**Fix plan:** `plans/bugfix-flash-wake-after-standby-plan.md`
+**Related requirements:** FR-002 (no reading after the first is stored), FR-003 (no
+reading after the second is sent), FR-015 (its intent: a flash problem must not stop
+LoRa sends), NFR-001 (a node that hangs after one cycle can't run unserviced).
+Introduced by the flash-storage implementation (commit `1b4514a`, ADR-001); the SD
+build is not affected.
+
+**Reproduction steps:**
+1. Build `env:zeroUSB` with `LOG_STORAGE_FLASH=1`, `DEBUG_LOG=0`,
+   `STANDBY_MODE=1` and `SAMPLE_ONCE_PER_MINUTE=1`; node 12 on the bench, SD card
+   fitted.
+2. Flash the board and let it boot. Cycle 1 sends, logs to flash, and sleeps.
+3. At the next `SAMPLE_SECOND` the node wakes and sends its second data message.
+4. Watch the STATE pins: cycle 2 sets STATE_1, STATE_2 and STATE_4, never STATE_5.
+   No further messages arrive at the main node.
+
+**Expected behavior:** The node logs each reading to flash (FR-002), sends it
+(FR-003) and goes back to sleep every cycle. If the flash ever fails, the node keeps
+sending and reports the failure in its status byte (FR-010, FR-015).
+
+**Actual behavior:** On cycle 2 the node never returns from `flash_log_record()`
+and never sleeps again. Sampling and LoRa sends stop until the node is reset.
+
+**Root cause:** Partly established. *Confirmed on the bench (2026-11-15):*
+- The hang is in the read-back in `flash_log_record()`
+  (`src/leaf_node.cc:660`): a STATE pin set after `flash_file.write()` goes high.
+- After `flash_wakeup()` in `sleep_node()` (`src/leaf_node.cc:1081`) the chip's
+  JEDEC ID reads all 0xFF, so the chip is still in deep power-down. In that mode the
+  W25Q16JV ignores every command except Release Power-down (ABh), including Read
+  Status (datasheet Rev G, Power-down section).
+- MISO (pin 22) keeps the pull-up `setup()` gives it, so a silent chip reads 0xFF.
+  SerialFlash takes that as BUSY=1, and its busy-wait (`SerialFlashChip::wait()`)
+  has no time limit, so it never returns.
+- Without deep power-down (`flash_sleep()` removed) the loop runs normally; the SD
+  build runs normally.
+- The same wake command works in `setup()`: after a reset with the chip asleep, the
+  first `SerialFlash.begin()` fails and the one after `flash_wakeup()` succeeds.
+- Sending the wake twice in `sleep_node()` makes the loop work. In that build the ID
+  check after the *first* wake also passes, which is not explained.
+
+*Ruled out:* the wake delay (code waits 30 µs; tRES1 is 3 µs max). Standby itself,
+and SPI in general (the radio works on cycle 2). The first-transaction-after-
+`SPI.begin()` idea (every `beginTransaction()` in this core resets the SERCOM, so no
+transaction is special).
+
+*Still open:* why the wake is sometimes lost. The leading suspect is the fitted SD
+card. The flash build cuts its power (`SD_PWR` LOW, `src/leaf_node.cc:1132`) but
+still drives `SD_CS` HIGH (`:1141`), which can partly power the card through its
+input protection and leave it in an undefined state on the shared SPI bus. Not yet
+tested by removing the card. A logic-analyzer capture of the failing wake would
+settle it.
+
+**Work Log**
+
+**2026-11-15 11:20** — /fix-bug: flash build hangs on the second wake cycle (bench
+findings from tests 1–3, the double-wake test, and the datasheet).
+Logged from the bench session. The hang mechanism is confirmed: a chip still in deep
+power-down, a pulled-up MISO reading as permanently busy, and an untimed library
+busy-wait. Why the wake is lost is not confirmed, so the plan fixes the hang
+whatever the cause (verify the wake and retry; never wait on the chip without a time
+limit). It also stops driving `SD_CS` into an unpowered card, and keeps the card test
+as a diagnostic step. User set severity Critical, confirmed an SD card is fitted, and
+chose FR-002, FR-003, FR-015 and NFR-001 as related requirements.
+
+---
+
 <!-- Add new bugs via /fix-bug, or by hand — keep the section format: metadata lines,
      then Reproduction / Expected / Actual / Root Cause. A bug with no reproduction
      steps yet is a symptom report, not a bug entry — get concrete steps before
