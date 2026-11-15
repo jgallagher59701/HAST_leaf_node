@@ -313,19 +313,22 @@ Steps:
 
 - **FR-014 detection-window length** (Phase 7 step 2). Reusing the existing
   10 s `BOOT_SAFETY_DELAY` costs no extra awake time (IC-003). Longer means more
-  battery per boot. Blocks Phase 7.
+  battery per boot. Blocks Phase 7. **Decision** Longer is OK. Cap this at one minute.
 - **UC-002: is the reader started before or after the node is reset?** If after,
-  the reader can miss the detection window. Blocks the Phase 7 handshake design.
+  the reader can miss the detection window. Blocks the Phase 7 handshake design. 
+  **Decision** The reader is started before the reset. The sequence is: USB connected, 
+  reader starts, reset on the leaf node.
 - **UC-002 step 5 and interrupted transfers:** what the node does when a
   transfer ends or is cut off: reboot, return to normal operation, or stay in
-  transfer mode until unplugged. Blocks Phase 7 step 3.
+  transfer mode until unplugged. Blocks Phase 7 step 3. **Decision** Stay in 
+  transfer mode until unplugged or reset.
 - **FR-013: output format, language, and where the reader lives.** Blocks
-  Phase 8.
+  Phase 8. **Decision** In this repo in a subdirectory. Written in Python.
 - **Which status bit means "flash full"** (Phase 5 step 4). Options: (a) reuse
   `0x10` (`SD_NO_MORE_NAMES`). It's already persistent, and the flash build has
   no numbered-file rollover, but its meaning would then differ by build.
   (b) Reassign another bit for both builds. (c) Widen `status`, which changes
-  the wire format and the main node. Blocks Phase 5.
+  the wire format and the main node. Blocks Phase 5. **Decision** use SD_NO_MORE_NAMES
 - **`# SLOT` / `# SYNC` diagnostic lines in the flash build** (Phase 4 step 7).
   The node-time-slots work uses them to size guard bands (FR-011, NFR-006).
   Options: (a) record them only in SD builds, which fits ADR-001's "SD is easier
@@ -335,15 +338,18 @@ Steps:
 - **Flash part number, exact capacity, and wake timing** (Phases 3 and 4). Read
   `SerialFlash.readID()` / `capacity()` on the bench and check the datasheet.
   This blocks the file size in Phase 4 step 2 and the delay in Phase 3 step 2.
+  **Decision** Part number Winbond W25Q16JV. Datasheet in repo.
 - **`sizeof(data_message_t)` on the target compiler** (Phase 4 step 1). Blocks
   the file-size calculation and the reader's decoder.
 - **Header or magic-number record** (Phase 4 step 6). Now a reader-compatibility
   question. Blocks Phase 4 step 6 and Phase 8 step 3.
+  **Decision** Magic number.
 - **Requirement wording** (Phase 1). Blocks Phase 1.
 - Dropped from the earlier draft: "does `remove()` reclaim space" and
   "cross-reset debug-log offset recovery". The flash build no longer creates
   files repeatedly and has no debug log. Cross-reset recovery is still needed,
   but for the data file, and Phase 4 step 3 covers it.
+  **Decision** The new wording is approved.
 
 ## Out of scope
 
