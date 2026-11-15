@@ -105,6 +105,15 @@ bool build_flash_log_header(uint8_t *buf, uint32_t slot_size, uint8_t node);
 /// magic, format version and slot size.
 bool check_flash_log_header(const uint8_t *buf, uint32_t slot_size);
 
+/// True if the first 3 bytes of a JEDEC ID read (manufacturer, type, capacity)
+/// came from a chip that answered: not all 0xFF (silent chip, MISO pulled up)
+/// and not all 0x00 (bus held low). BUG-005.
+bool flash_id_valid(const uint8_t *id);
+
+/// True once at least timeout_ms has elapsed between start_ms and now_ms
+/// (millis() values); correct across the 32-bit millis() wrap-around.
+bool deadline_passed(uint32_t start_ms, uint32_t now_ms, uint32_t timeout_ms);
+
 // ---------------------------------------------------------------------------
 // Reader protocol (FR-013, FR-014, UC-002). Line-oriented ASCII commands from
 // the desktop reader over USB serial, '\n' terminated ('\r' ignored):

@@ -318,8 +318,9 @@ and SPI in general (the radio works on cycle 2). The first-transaction-after-
 `SPI.begin()` idea (every `beginTransaction()` in this core resets the SERCOM, so no
 transaction is special).
 
-*Still open:* why the wake is sometimes lost. The leading suspect is the fitted SD
-card. The flash build cuts its power (`SD_PWR` LOW, `src/leaf_node.cc:1132`) but
+*Confirmed 2026-11-15 (see work log):* the fitted SD card makes the wake fail. With
+the card removed the node ran 21 cycles normally; with it refitted, it hung again.
+The original note on the suspect follows. The flash build cuts its power (`SD_PWR` LOW, `src/leaf_node.cc:1132`) but
 still drives `SD_CS` HIGH (`:1141`), which can partly power the card through its
 input protection and leave it in an undefined state on the shared SPI bus. Not yet
 tested by removing the card. A logic-analyzer capture of the failing wake would
@@ -336,6 +337,36 @@ whatever the cause (verify the wake and retry; never wait on the chip without a 
 limit). It also stops driving `SD_CS` into an unpowered card, and keeps the card test
 as a diagnostic step. User set severity Critical, confirmed an SD card is fitted, and
 chose FR-002, FR-003, FR-015 and NFR-001 as related requirements.
+
+**2026-11-15 12:10** — "without the SD card, the code as committed works - it sends
+one sample per minute. I downloaded the data and the flash was used correctly. I will
+put the SD card back in and restart the node."
+Plan step 1 result: with the card removed, the single-wake build (`92bd766`) runs
+normally, and the reader download shows the records written correctly. That points
+strongly at the fitted, unpowered SD card as what makes the wake fail. It isn't
+confirmed until the hang comes back with the card refitted (the user's next run).
+Number of cycles run without the card: 21.
+
+**2026-11-15 12:40** — "Without the SD card it ran for 21 cycles. With the card, it
+hangs (it has hung)."
+Control run done: with the card refitted, the same build hangs again. Root cause
+item "why the wake is lost" is now confirmed as the fitted SD card, which the flash
+build leaves unpowered while driving `SD_CS` HIGH. The exact electrical mechanism
+(back-powering through CS and/or the shared MOSI/SCK lines) is not measured. Plan
+steps 2–4 still apply; step 5 now applies and waits on Open question 1.
+
+**2026-11-15 13:00** — "Yes, do those things" (add IC-009 and implement plan steps
+2–5).
+Added IC-009 (flash-build nodes ship with no SD card). Implemented the fix,
+uncommitted on `jhrg/flash-wake-after-standby`:
+- a wake that checks the chip's ID and retries 3 times;
+- a 10 ms limit on every wait for the chip in the loop path;
+- skipping the flash for a cycle (with 0x08 and a LoRa report) when it doesn't
+  answer;
+- `SD_CS` left as an input in the flash build.
+Native tests 58/58 (6 new). SD build is the same size; the flash build has no new
+warnings or `pio check` findings. Bench verification (plan steps 3, 3a, 4 and 5) is
+not done, so the status stays `Fix Planned`.
 
 ---
 

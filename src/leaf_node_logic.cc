@@ -143,6 +143,16 @@ bool check_flash_log_header(const uint8_t *buf, uint32_t slot_size) {
            && buf[FLASH_LOG_MAGIC_SIZE + 1] == (uint8_t)slot_size;
 }
 
+bool flash_id_valid(const uint8_t *id) {
+    bool all_ff = id[0] == 0xFF && id[1] == 0xFF && id[2] == 0xFF;
+    bool all_00 = id[0] == 0x00 && id[1] == 0x00 && id[2] == 0x00;
+    return !all_ff && !all_00;
+}
+
+bool deadline_passed(uint32_t start_ms, uint32_t now_ms, uint32_t timeout_ms) {
+    return (uint32_t)(now_ms - start_ms) >= timeout_ms;
+}
+
 // ---------------------------------------------------------------------------
 // Reader protocol (FR-013, FR-014)
 // ---------------------------------------------------------------------------

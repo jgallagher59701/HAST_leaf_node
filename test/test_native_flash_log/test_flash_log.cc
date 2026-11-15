@@ -231,6 +231,40 @@ void test_crc32_chunked_matches_whole() {
     TEST_ASSERT_EQUAL_HEX32(0u, crc32_update(0, nullptr, 0));
 }
 
+// BUG-005: a chip still in deep power-down reads all 0xFF.
+void test_flash_id_valid_accepts_w25q16jv() {
+    const uint8_t id[] = {0xEF, 0x40, 0x15};
+    TEST_ASSERT_TRUE(flash_id_valid(id));
+}
+
+void test_flash_id_valid_rejects_silent_or_stuck_bus() {
+    const uint8_t ff[] = {0xFF, 0xFF, 0xFF};
+    const uint8_t zero[] = {0x00, 0x00, 0x00};
+    TEST_ASSERT_FALSE(flash_id_valid(ff));
+    TEST_ASSERT_FALSE(flash_id_valid(zero));
+}
+
+void test_flash_id_valid_partial_ff_is_valid() {
+    const uint8_t id[] = {0xFF, 0xFF, 0x15};
+    TEST_ASSERT_TRUE(flash_id_valid(id));
+}
+
+void test_deadline_passed_basic() {
+    TEST_ASSERT_FALSE(deadline_passed(1000, 1000, 10));
+    TEST_ASSERT_FALSE(deadline_passed(1000, 1009, 10));
+    TEST_ASSERT_TRUE(deadline_passed(1000, 1010, 10));
+    TEST_ASSERT_TRUE(deadline_passed(1000, 5000, 10));
+}
+
+void test_deadline_passed_across_millis_wrap() {
+    TEST_ASSERT_FALSE(deadline_passed(0xFFFFFFFAu, 0x00000002u, 10)); // 8 ms elapsed
+    TEST_ASSERT_TRUE(deadline_passed(0xFFFFFFFAu, 0x00000004u, 10));  // 10 ms elapsed
+}
+
+void test_deadline_passed_zero_timeout() {
+    TEST_ASSERT_TRUE(deadline_passed(42, 42, 0));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_file_length_is_chip_minus_directory_block);
@@ -256,5 +290,11 @@ int main() {
     RUN_TEST(test_format_hello_reply);
     RUN_TEST(test_crc32_standard_check_value);
     RUN_TEST(test_crc32_chunked_matches_whole);
+    RUN_TEST(test_flash_id_valid_accepts_w25q16jv);
+    RUN_TEST(test_flash_id_valid_rejects_silent_or_stuck_bus);
+    RUN_TEST(test_flash_id_valid_partial_ff_is_valid);
+    RUN_TEST(test_deadline_passed_basic);
+    RUN_TEST(test_deadline_passed_across_millis_wrap);
+    RUN_TEST(test_deadline_passed_zero_timeout);
     return UNITY_END();
 }

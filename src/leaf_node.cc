@@ -225,6 +225,11 @@ static_assert(NODE_ADDRESS >= 1 && NODE_ADDRESS <= MAX_LEAF_NODES
 // W25Q16JV release-from-power-down time (tRES1) is 3 us max (datasheet Rev G,
 // AC Electrical Characteristics). Use a 10x margin; the cost is negligible.
 #define FLASH_WAKEUP_DELAY_US 30
+// BUG-005: never wait on the flash chip without a limit. Page program (tPP)
+// is 3 ms max per the datasheet, so 10 ms means the chip isn't answering.
+#define FLASH_PROGRAM_TIMEOUT_MS 10
+// Wake attempts per cycle before giving up on the flash for that cycle.
+#define FLASH_WAKE_TRIES 3
 // Transfer mode: if no USB start-of-frame is seen for this long, the cable has
 // been unplugged and the node reboots into normal operation (UC-002).
 #define USB_UNPLUGGED_MS 500
@@ -531,6 +536,10 @@ void debug_log(const char *msg) {
 SerialFlashFile flash_file;
 uint32_t flash_slot_count = 0; // slots in the data file, header slot included
 uint32_t flash_next_slot = 0;  // next slot to write; 1 + number of records stored
+// False when the chip didn't start, didn't answer after a wake, or didn't
+// finish a write in time (BUG-005). Skips flash access until the next
+// successful wake, so a silent chip costs records, never a hung node.
+bool flash_available = true;
 
 /**
  * @brief Wake the flash chip from deep power-down
@@ -546,10 +555,56 @@ void flash_wakeup() {
 }
 
 /**
- * @brief Finish any pending flash program/erase, then put the chip in deep power-down
+ * @brief Poll the chip until it isn't busy, for at most timeout_ms
+ *
+ * SerialFlash.wait() has no time limit, and a chip in deep power-down never
+ * answers: MISO's pull-up reads as status 0xFF, i.e. busy forever (BUG-005).
+ * ready() does one status read per call and clears the library's busy flag
+ * once the chip reports idle; it returns true at once if that flag is clear.
+ * @return true if the chip is idle (or nothing was pending)
+ */
+static bool flash_wait_ready(uint32_t timeout_ms) {
+    uint32_t start = millis();
+    while (!SerialFlash.ready()) {
+        if (deadline_passed(start, millis(), timeout_ms))
+            return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Wake the flash chip and check that it answers, retrying (BUG-005)
+ *
+ * Only calls SerialFlash functions that can't wait forever: readID() is used
+ * only after flash_wait_ready() has cleared any pending busy flag.
+ * @return true if the chip returned a valid JEDEC ID
+ */
+static bool flash_wake_verified() {
+    for (int attempt = 0; attempt < FLASH_WAKE_TRIES; ++attempt) {
+        flash_wakeup();
+        if (!flash_wait_ready(FLASH_PROGRAM_TIMEOUT_MS))
+            continue;
+        uint8_t id[5];
+        SerialFlash.readID(id);
+        if (flash_id_valid(id))
+            return true;
+    }
+    return false;
+}
+
+/**
+ * @brief Finish any pending flash program, then put the chip in deep power-down
+ *
+ * Skipped when the flash isn't available: SerialFlash.sleep() calls the
+ * unbounded wait() whenever its busy flag is set (BUG-005).
  */
 void flash_sleep() {
-    SerialFlash.wait();
+    if (!flash_available)
+        return;
+    if (!flash_wait_ready(FLASH_PROGRAM_TIMEOUT_MS)) {
+        flash_available = false;
+        return;
+    }
     SerialFlash.sleep();
     SPI.endTransaction(); // see flash_wakeup()
 }
@@ -570,6 +625,7 @@ static void flash_init_failed(const char *why, int blink_code) {
     blink(STATUS_LED, blink_code, ERROR_TIMES);
     digitalWrite(STATUS_LED, HIGH);
     status |= STORAGE_INIT_ERROR;
+    flash_available = false; // never touch the chip again this boot (BUG-005)
 }
 
 /**
@@ -641,6 +697,16 @@ void flash_log_record(const data_message_t *data) {
     if (status & STORAGE_INIT_ERROR)
         return;
 
+    // The wake in sleep_node() failed (status has STORAGE_WAKEUP_ERROR). Report
+    // it here, inside this node's transmit slot (FR-010, BUG-005).
+    if (!flash_available) {
+        char error_info[64];
+        snprintf(error_info, sizeof(error_info), "Flash not answering, record not stored, node status: 0x%02x.",
+                 status);
+        report_error_to_main_node(error_info, MAIN_NODE_ADDRESS);
+        return;
+    }
+
     uint32_t offset = flash_next_slot * DATA_MESSAGE_SIZE;
     if (!record_fits(offset, DATA_MESSAGE_SIZE, flash_slot_count * DATA_MESSAGE_SIZE)) {
         status |= STORAGE_FULL;
@@ -653,6 +719,18 @@ void flash_log_record(const data_message_t *data) {
     // Always move on: even a failed program leaves the slot non-erased, and
     // flash can't be reprogrammed without an erase.
     ++flash_next_slot;
+
+    // Wait (bounded) for the program to finish before the read-back: read()
+    // would otherwise call SerialFlash's unbounded wait() (BUG-005).
+    if (!flash_wait_ready(FLASH_PROGRAM_TIMEOUT_MS)) {
+        flash_available = false;
+        status |= STORAGE_WRITE_ERROR;
+        char error_info[64];
+        snprintf(error_info, sizeof(error_info), "Flash write timed out, slot %lu, node status: 0x%02x.",
+                 (unsigned long)(flash_next_slot - 1), status);
+        report_error_to_main_node(error_info, MAIN_NODE_ADDRESS);
+        return;
+    }
 
     // SerialFlashFile::write() can't report a failed program, so read it back.
     uint8_t check[DATA_MESSAGE_SIZE];
@@ -1078,7 +1156,13 @@ void sleep_node() {
 #endif
 
 #if FLASH_LOG
-    flash_wakeup();
+    // Retry the wake and check the chip answers; on failure skip the flash
+    // this cycle and keep sampling and sending (BUG-005).
+    if (!(status & STORAGE_INIT_ERROR)) {
+        flash_available = flash_wake_verified();
+        if (!flash_available)
+            status |= STORAGE_WAKEUP_ERROR;
+    }
 #endif
 
     // Symmetric with the shutdown message above: only safe to log once SPI is
@@ -1137,8 +1221,15 @@ void setup() {
     // device's own driver (RadioHead, SdFat) only asserts its CS for the
     // duration of its own transactions, so nothing else keeps these pins
     // deselected between transactions. jhrg 9/14/26
+#if SD
     pinMode(SD_CS, OUTPUT);
     digitalWrite(SD_CS, HIGH);
+#else
+    // Flash build: the SD slot is unpowered and must be empty (IC-009). Don't
+    // drive CS (or pull it up) into a card fitted by mistake - it stopped the
+    // flash chip waking after standby (BUG-005).
+    pinMode(SD_CS, INPUT);
+#endif
     pinMode(RFM95_CS, OUTPUT);
     digitalWrite(RFM95_CS, HIGH);
 #if FLASH_LOG

@@ -106,6 +106,9 @@ condition can be set at once:
 | `0x02` | `RFM95_NO_REPLY` — main node didn't acknowledge | No — cleared each loop |
 | `0x04` | `SD_FILE_ENTRY_WRITE_ERROR` — couldn't append this reading to the SD log | No — cleared each loop |
 | `0x08` | `SD_CARD_WAKEUP_ERROR` — SD card didn't come back after waking from standby | No — cleared each loop |
+| `0x08` | `FLASH_WAKE_FAILED` – The Flash memory did not wake up from standby | No – cleared for each loop |
+| `0x04` | `FLASH_WRITE_TIMEOUT` – The Flash memory write timed out | No – cleared for each loop |
+
 | `0x10` | `SD_NO_MORE_NAMES` — ran out of `DataNN.csv` names; logging to `Data99.csv` | Yes — set once at boot |
 | `0x20` | `SD_CARD_INIT_ERROR` — SD card failed to initialize at boot | Yes — set once at boot |
 | `0x40` | `RFM95_INIT_ERROR` — LoRa radio failed to initialize at boot | Yes — set once at boot |

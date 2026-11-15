@@ -1,7 +1,7 @@
 # Bugfix Plan: Flash build hangs on the second cycle — flash chip doesn't answer after waking from standby
 
 **Bug:** BUG-005
-**Status:** Draft
+**Status:** In Progress
 **Created:** 2026-11-15
 
 ## Summary
@@ -31,7 +31,9 @@ Established on the bench and in the code (details and evidence in BUG-005):
 2. **Why the firmware can't recover (confirmed).** Nothing checks that the wake
    worked, and nothing bounds a wait on the chip. So a single lost wake turns into a
    permanent hang rather than one missing record.
-3. **Why the wake is lost (open).**
+3. **Why the wake is lost (confirmed 2026-11-15: the fitted SD card).** Without the
+   card the node ran 21 cycles normally; with it refitted it hung again. The exact
+   electrical path is not measured. The analysis before that test:
    - *Ruled out:* the wake delay (30 µs against tRES1 = 3 µs max), standby itself,
      and the SPI peripheral (the radio works on the same bus in cycle 2).
    - *Unexplained:* the same wake works in `setup()`; sending it twice in
@@ -42,8 +44,8 @@ Established on the bench and in the code (details and evidence in BUG-005):
      That can partly power the card through its input protection and leave it in an
      undefined state on the shared bus. Untested.
 
-Items 1 and 2 are the bug this plan fixes. Item 3 is investigated in step 1 below,
-but the fix doesn't depend on its answer.
+Items 1 and 2 are the bug this plan fixes. Item 3 was settled by step 1 below; it
+decides step 5.
 
 ## Related requirements
 
@@ -71,18 +73,23 @@ build (the committed code) and run at least 60 once-a-minute cycles.
 Either way, steps 2–4 go ahead.
 
 **Step 2 — Verified wake with retry** (`src/leaf_node.cc`, hardware layer).
-- `flash_wakeup()` returns `bool`: send ABh, wait `FLASH_WAKEUP_DELAY_US`, then check
-  the chip answers.
-- The check must not use any SerialFlash call that waits without a limit. Poll
-  `SerialFlash.ready()` (one status read per call) until a deadline. Only after it
-  returns true is `busy` clear, so `SerialFlash.readID()` is then safe.
-- Read the ID and accept it only if it is not all 0xFF and not all 0x00.
+- New `flash_wake_verified()`: send ABh with the existing `flash_wakeup()`, then check
+  the chip answers. `flash_wakeup()` itself is unchanged, so `flash_log_init()`
+  behaves as before.
+- The check must not use any SerialFlash call that waits without a limit. First poll
+  `SerialFlash.ready()` (one status read per call) until a deadline, which clears the
+  library's `busy` flag left by an earlier timed-out write. `ready()` returns at once
+  when `busy` is already clear. Then `SerialFlash.readID()` is safe.
+- Accept the ID only if it is not all 0xFF and not all 0x00.
 - Retry the whole wake up to `FLASH_WAKE_TRIES` (3) times.
 - In `sleep_node()`, a failed wake sets a file-scope `flash_available = false` and
-  `status |= STORAGE_WAKEUP_ERROR` (0x08, already defined, transient). It also sends
-  "Flash wake failed" to the main node, as `flash_log_record()` already does for
-  write errors (FR-010).
+  `status |= STORAGE_WAKEUP_ERROR` (0x08, already defined, transient).
+- The LoRa report ("Flash not answering", FR-010) is sent from `flash_log_record()`,
+  inside the node's transmit slot. `sleep_node()` runs right after the wake, outside
+  the slot.
 - The next cycle tries the wake again; the flag is reset on every successful wake.
+- A failed `flash_log_init()` also sets `flash_available = false`, so `flash_sleep()`
+  no longer waits on a chip that never started.
 
 **Step 3 — Time limit on every wait for the chip in the loop path.**
 - In `flash_log_record()`, return early if `!flash_available`.
@@ -104,12 +111,13 @@ one missing record, a storage-error status bit and a LoRa error report.
 - Native tests for both, including `millis()` wrap-around. These are the parts that
   can be tested off the board.
 
-**Step 5 — SD card on an unpowered slot (only if step 1 points at the card).**
-- Stop driving `SD_CS` HIGH in the flash build; make it `INPUT`, no pull-up.
-- MOSI and SCK still reach an unpowered card, so this may not be enough. If step 1
-  implicates the card, the other options are (a) flash-build nodes ship without a
-  card, written down as a constraint, or (b) a hardware change. That choice is
-  yours, not this plan's — see Open questions.
+**Step 5 — SD card in the flash build (step 1 confirmed the card; decided
+2026-11-15).**
+- New constraint IC-009: flash-build nodes ship with no SD card.
+- In the flash build, leave `SD_CS` as `INPUT` with no pull-up instead of driving it
+  HIGH, so a card fitted by mistake is fed less current. MOSI and SCK still reach it,
+  so this lowers the risk but doesn't remove it; steps 2–3 keep the node running
+  regardless.
 
 **Why this scope.** The retry in step 2 alone would cover this one symptom. The
 untimed waits in step 3 are the design gap that turns any flash fault into a dead
@@ -120,9 +128,9 @@ wake (step 1) matters but must not block making the node robust.
 
 - **SD build.** All changes are inside `#if FLASH_LOG` blocks. Check: the SD build is
   the same size before and after (it was 64,856 B flash, 6,752 B RAM at `1b4514a`).
-- **`flash_log_init()`** also calls `flash_wakeup()`; the new `bool` return must
-  still give the same behaviour after a reset with the chip asleep. Its first
-  `begin()` failing is expected and must not be treated as an error.
+- **`flash_log_init()`** calls `flash_wakeup()`, which is unchanged. Its first
+  `begin()` failing after a reset with the chip asleep is still expected.
+- **`SD_CS`** changes only in the flash build; the SD build still drives it HIGH.
 - **The reader path** (`reader_send_dump()`) runs from `setup()` with the chip awake;
   it isn't changed.
 - **Status bits.** `STORAGE_WAKEUP_ERROR` and `STORAGE_WRITE_ERROR` already exist and
@@ -138,9 +146,12 @@ wake (step 1) matters but must not block making the node robust.
    tests pass, along with the existing 52.
 2. **Builds.** `pio run -e zeroUSB` passes in both configurations; SD build size is
    unchanged. `pio check` shows no new findings.
-3. **Original reproduction, now passing.** The BUG-005 steps with the single wake:
+3. **Original reproduction, now passing.** The BUG-005 steps, card removed (IC-009):
    the node runs at least 60 cycles with STATE_5 set every cycle, and a reader
    download shows one record per cycle.
+3a. **Card fitted by mistake.** Same build with the card in: the node must never
+   hang. Any cycle whose wake fails sends status 0x08 and a "Flash not answering"
+   report, and its record is missing from the download.
 4. **Fault injection: wake fails.** Temporarily skip the wake command entirely (or hold
    the chip asleep). Expected: the node keeps sending every cycle with status 0x08
    set and an error message at the main node, and never hangs.
@@ -153,9 +164,8 @@ wake (step 1) matters but must not block making the node robust.
 
 ## Open questions
 
-1. If step 1 shows the SD card causes the lost wake, which do you want: ship flash
-   nodes without a card (and record that as an IC), stop driving `SD_CS` and accept
-   the risk, or change the hardware?
+1. ~~How to handle the SD card if it causes the lost wake.~~ Decided 2026-11-15: ship
+   flash nodes with no card (IC-009), and also leave `SD_CS` as an input.
 2. Should FR-015 be widened (or a new FR added) to cover local storage that stops
    responding, not just a full file? See Related requirements.
 3. Should the flash build stop putting the chip into deep power-down altogether, if
@@ -184,3 +194,15 @@ safeguards are confirmed; the reason the wake is lost is not. So the plan makes 
 node unable to hang on a silent chip whatever the cause (verified wake with retry;
 time-limited waits), and adds a bench step to test the fitted-SD-card suspect, with
 the card-handling decision left as an open question.
+
+**2026-11-15 12:40** — "Without the SD card it ran for 21 cycles. With the card, it
+hangs (it has hung)."
+Step 1 is done and identifies the fitted SD card as the cause of the lost wake.
+Updated Root cause item 3. Step 5 now applies; how to handle the card is still Open
+question 1 and needs the user's decision before implementation.
+
+**2026-11-15 13:00** — "Yes, do those things" (add IC-009 and implement steps 2–5).
+Added IC-009 (no SD card in flash-build nodes) and recorded the decision on Open
+question 1. Revised step 2 while implementing: a new `flash_wake_verified()` instead
+of changing `flash_wakeup()`'s return, so `flash_log_init()` is unaffected, and the
+LoRa report moved into `flash_log_record()` so it is sent inside the node's slot.
