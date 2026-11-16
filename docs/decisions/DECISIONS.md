@@ -86,3 +86,53 @@ The SD build keeps its current behavior, including the SD debug log (FR-009).
 `plans/flash-storage-plan.md`, `docs/deep-dives/flash-sample-capacity.md`
 
 ---
+
+## ADR-002 — Store each flash record in a 32-byte slot, with the bytes past the 24-byte record reserved
+
+**Date:** 2026-11-15
+**Status:** Accepted
+
+**Context:** The flash build stores each reading as a raw 24-byte `data_message_t`
+dump, one per slot, so slot size equals record size (ADR-001 gives 28 bytes; the
+record is actually 24). The W25Q16JV programs in 256-byte pages, and 256 is not a
+multiple of 24, so about one slot in eleven crosses a page boundary. SerialFlash
+writes such a slot as two page programs and, between them, waits on the chip with no
+time limit. A chip that stops answering mid-record (BUG-005 fault test, 2026-11-15)
+then hangs the node. Separately, it seems likely the node will measure and record
+more per reading than today's record holds.
+
+**Decision:** Each record occupies a 32-byte slot. The record itself stays 24 bytes,
+unchanged; the remaining 8 bytes of each slot are reserved, written as `0x00`, and
+ignored by the reader. The header slot is 32 bytes too, and the flash data file
+format version goes to 2. Because 32 divides 256 and the data file starts on a
+block boundary, no slot crosses a page, so every record is written in a single page
+program. Using the reserved bytes needs a new record definition, brought in with its
+own feature and requirement; this decision only reserves the space.
+
+**Alternatives considered:**
+- Keep 24-byte slots and split each write at the page boundary in the firmware, with
+  a time-limited wait between the parts — fixes the hang and keeps capacity, but
+  leaves no room to grow the record and keeps the split logic in the write path.
+- Patch or replace SerialFlash's write so it never waits without a limit — touches a
+  third-party library (unpinned, separate task) and still leaves no room to grow.
+- A larger slot (64 bytes) — more growth room but halves capacity to ~3.6 years,
+  near NFR-002's > 2 years stretch target with no stated need for that much space.
+
+**Consequences:**
+- Capacity falls from 84,649 to 63,487 hourly records (about 9.7 to 7.2 years; the
+  file is 2 MB less one 64 KB block). Still well beyond battery life (NFR-001,
+  NFR-002).
+- On-flash format changes: a node with a version-1 file refuses to append to it, so
+  each flash node must have its data downloaded and its flash erased once.
+- The reader must accept 32-byte slots, decode the first 24 bytes, and discard the
+  reserved bytes.
+- The firmware must keep the no-straddle property: slot size must divide the page
+  size, and the data file must start on a page boundary (checked at build time and
+  at boot).
+- Adding data to the record later means a new record definition, format version,
+  and reader update.
+
+**Related:** ADR-001, BUG-005, FR-002, FR-013, NFR-001, NFR-002,
+`plans/bugfix-flash-wake-after-standby-plan.md`
+
+---

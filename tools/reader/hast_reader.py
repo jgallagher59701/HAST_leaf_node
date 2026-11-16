@@ -26,7 +26,7 @@ import time
 import zlib
 
 PROTOCOL_VERSION = 1
-FORMAT_VERSION = 1  # FLASH_LOG_FORMAT_VERSION in include/leaf_node_logic.h
+FORMAT_VERSION = 2  # FLASH_LOG_FORMAT_VERSION in include/leaf_node_logic.h
 MAGIC = b"HSTF"
 DATA_MESSAGE_TYPE = 10  # MessageType::data_message in lib/soil_sensor_common/messages.h
 
@@ -36,6 +36,11 @@ DATA_MESSAGE_TYPE = 10  # MessageType::data_message in lib/soil_sensor_common/me
 # leaf_node.cc has a static_assert on the size; if it fires, update this too.
 RECORD = struct.Struct("<BBxxIIHHhHB3x")
 RECORD_SIZE = RECORD.size  # 24
+
+# Each record sits at the start of a 32-byte slot (format version 2, ADR-002);
+# the slot's remaining bytes are reserved and discarded here.
+# FLASH_LOG_SLOT_SIZE in include/leaf_node_logic.h.
+SLOT_SIZE = 32
 
 # Same columns and value formatting as the SD build's data log
 # (data_message_to_string() in lib/soil_sensor_common/messages.cc).
@@ -64,8 +69,8 @@ def parse_hello(line):
 
 def check_header(data, slot_size):
     """Raise ReaderError unless data starts with a header slot this reader understands."""
-    if slot_size != RECORD_SIZE:
-        raise ReaderError(f"node reports {slot_size}-byte records; this reader decodes {RECORD_SIZE}-byte records")
+    if slot_size != SLOT_SIZE:
+        raise ReaderError(f"node reports {slot_size}-byte slots; this reader decodes {SLOT_SIZE}-byte slots")
     if len(data) < slot_size:
         raise ReaderError("download is shorter than the header slot")
     if data[:4] != MAGIC:
@@ -73,7 +78,7 @@ def check_header(data, slot_size):
     if data[4] != FORMAT_VERSION:
         raise ReaderError(f"file format version {data[4]}, this reader understands version {FORMAT_VERSION}")
     if data[5] != slot_size:
-        raise ReaderError(f"header says {data[5]}-byte records, node says {slot_size}")
+        raise ReaderError(f"header says {data[5]}-byte slots, node says {slot_size}")
 
 
 def decode_records(data, slot_size):
@@ -87,6 +92,7 @@ def decode_records(data, slot_size):
     rows = []
     skipped = 0
     for offset in range(slot_size, len(data) - slot_size + 1, slot_size):
+        # Only the record at the start of the slot; the reserved bytes after it are discarded.
         (msg_type, node, message, t, battery, last_tx, temp, humidity, status) = RECORD.unpack_from(data, offset)
         if msg_type != DATA_MESSAGE_TYPE:
             skipped += 1

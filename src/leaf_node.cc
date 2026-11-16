@@ -60,6 +60,14 @@
 #define FLASH_LOG 0
 #endif
 
+// FLASH_ERASE_BUILD=1 (flash build only, bench use): erase the whole flash
+// chip in flash_log_init() on every boot, then create a new empty data file.
+// Boot it once, then rebuild with 0 - left on, every boot erases all data.
+// Stands in for UC-002's erase program until one exists.
+#ifndef FLASH_ERASE_BUILD
+#define FLASH_ERASE_BUILD 0
+#endif
+
 #if FLASH_LOG && DEBUG_LOG
 #error "The flash build has no debug log (ADR-001): set DEBUG_LOG=0 when LOG_STORAGE_FLASH=1"
 #endif
@@ -305,9 +313,11 @@ uint8_t status = STATUS_OK;
 // are the file format (format version FLASH_LOG_FORMAT_VERSION) that
 // tools/reader decodes. On this target MessageType is one byte, giving 24
 // bytes; the 28 bytes in docs/deep-dives/flash-sample-capacity.md were
-// measured with the host compiler.
+// measured with the host compiler. Each record sits in a FLASH_LOG_SLOT_SIZE
+// (32-byte) slot; the bytes after it are reserved (ADR-002).
 static_assert(sizeof(data_message_t) == 24,
               "data_message_t layout changed: bump FLASH_LOG_FORMAT_VERSION and update tools/reader");
+static_assert(DATA_MESSAGE_SIZE <= FLASH_LOG_SLOT_SIZE, "a data record must fit in one flash slot (ADR-002)");
 
 
 /// Debugging output - set the state of unused GPIOs to track progress
@@ -612,8 +622,8 @@ void flash_sleep() {
 /// find_first_erased_slot() callback: read one slot of the data file.
 static bool flash_slot_erased(uint32_t slot, void *ctx) {
     (void)ctx;
-    uint8_t buf[DATA_MESSAGE_SIZE];
-    flash_file.seek(slot * DATA_MESSAGE_SIZE);
+    uint8_t buf[FLASH_LOG_SLOT_SIZE];
+    flash_file.seek(slot * FLASH_LOG_SLOT_SIZE);
     flash_file.read(buf, sizeof(buf));
     return slot_is_erased(buf, sizeof(buf));
 }
@@ -645,6 +655,14 @@ void flash_log_init() {
         return;
     }
 
+#if FLASH_ERASE_BUILD
+    // Bench-only erase (see FLASH_ERASE_BUILD above). The wait has no time
+    // limit; chip erase takes 5 s typical, 25 s max (tCE, datasheet Rev G).
+    SerialFlash.eraseAll();
+    while (!SerialFlash.ready()) {
+    }
+#endif
+
     if (!SerialFlash.exists(FLASH_LOG_FILE_NAME)) {
         uint8_t id[5];
         SerialFlash.readID(id);
@@ -662,11 +680,18 @@ void flash_log_init() {
         flash_init_failed("Couldn't open the flash data file", STORAGE_BEGIN_FAIL);
         return;
     }
-    flash_slot_count = flash_log_slot_count(flash_file.size(), DATA_MESSAGE_SIZE);
+    // A slot can't cross a page only if the file starts on a page boundary
+    // (ADR-002). createErasable() block-aligns it; check rather than assume,
+    // since a page-crossing write can hang the node (BUG-005).
+    if (!flash_page_aligned(flash_file.getFlashAddress())) {
+        flash_init_failed("Flash data file isn't page-aligned", STORAGE_BEGIN_FAIL);
+        return;
+    }
+    flash_slot_count = flash_log_slot_count(flash_file.size(), FLASH_LOG_SLOT_SIZE);
 
     // Slot 0 is the header. It's still erased if this is the first boot, or if
     // power was lost between creating the file and writing the header.
-    uint8_t header[DATA_MESSAGE_SIZE];
+    uint8_t header[FLASH_LOG_SLOT_SIZE];
     flash_file.seek(0);
     flash_file.read(header, sizeof(header));
     if (slot_is_erased(header, sizeof(header))) {
@@ -680,7 +705,7 @@ void flash_log_init() {
     }
 
     flash_next_slot = find_first_erased_slot(1, flash_slot_count, flash_slot_erased, nullptr);
-    if (!record_fits(flash_next_slot * DATA_MESSAGE_SIZE, DATA_MESSAGE_SIZE, flash_slot_count * DATA_MESSAGE_SIZE))
+    if (!record_fits(flash_next_slot * FLASH_LOG_SLOT_SIZE, FLASH_LOG_SLOT_SIZE, flash_slot_count * FLASH_LOG_SLOT_SIZE))
         status |= STORAGE_FULL; // FR-015, survives resets because the file stays full
 }
 
@@ -691,7 +716,8 @@ void flash_log_init() {
  * caller keeps sending readings over LoRa (FR-015). A write that doesn't read
  * back correctly sets STORAGE_WRITE_ERROR and is reported to the main node
  * (FR-010).
- * @param data The reading, stored as a raw data_message_t dump
+ * @param data The reading, stored as a raw data_message_t dump in a 32-byte slot
+ *             whose bytes after the record are reserved and zero (ADR-002)
  */
 void flash_log_record(const data_message_t *data) {
     if (status & STORAGE_INIT_ERROR)
@@ -707,14 +733,19 @@ void flash_log_record(const data_message_t *data) {
         return;
     }
 
-    uint32_t offset = flash_next_slot * DATA_MESSAGE_SIZE;
-    if (!record_fits(offset, DATA_MESSAGE_SIZE, flash_slot_count * DATA_MESSAGE_SIZE)) {
+    uint32_t offset = flash_next_slot * FLASH_LOG_SLOT_SIZE;
+    if (!record_fits(offset, FLASH_LOG_SLOT_SIZE, flash_slot_count * FLASH_LOG_SLOT_SIZE)) {
         status |= STORAGE_FULL;
         return;
     }
 
+    // The whole slot goes in one write; it never crosses a page, so SerialFlash
+    // sends it as a single program with no unbounded wait inside (ADR-002).
+    uint8_t slot[FLASH_LOG_SLOT_SIZE];
+    build_flash_slot(slot, sizeof(slot), data, DATA_MESSAGE_SIZE);
+ 
     flash_file.seek(offset);
-    flash_file.write(data, DATA_MESSAGE_SIZE);
+    flash_file.write(slot, sizeof(slot));
 
     // Always move on: even a failed program leaves the slot non-erased, and
     // flash can't be reprogrammed without an erase.
@@ -733,10 +764,10 @@ void flash_log_record(const data_message_t *data) {
     }
 
     // SerialFlashFile::write() can't report a failed program, so read it back.
-    uint8_t check[DATA_MESSAGE_SIZE];
+    uint8_t check[FLASH_LOG_SLOT_SIZE];
     flash_file.seek(offset);
     flash_file.read(check, sizeof(check));
-    if (memcmp(check, data, DATA_MESSAGE_SIZE) != 0) {
+    if (memcmp(check, slot, sizeof(slot)) != 0) {
         status |= STORAGE_WRITE_ERROR;
         char error_info[64];
         snprintf(error_info, sizeof(error_info), "Flash write error, slot %lu, node status: 0x%02x.",
@@ -766,7 +797,7 @@ bool usb_host_present() {
 void reader_send_hello() {
     char reply[64];
     uint32_t records = flash_next_slot > 0 ? flash_next_slot - 1 : 0;
-    format_reader_hello_reply(reply, sizeof(reply), NODE_ADDRESS, DATA_MESSAGE_SIZE, flash_slot_count, records);
+    format_reader_hello_reply(reply, sizeof(reply), NODE_ADDRESS, FLASH_LOG_SLOT_SIZE, flash_slot_count, records);
     Serial.print(reply);
 }
 
@@ -777,12 +808,12 @@ void reader_send_dump() {
         return;
     }
 
-    uint32_t nbytes = flash_next_slot * DATA_MESSAGE_SIZE;
+    uint32_t nbytes = flash_next_slot * FLASH_LOG_SLOT_SIZE;
     char line[32];
     snprintf(line, sizeof(line), "DATA %lu\n", (unsigned long)nbytes);
     Serial.print(line);
 
-    uint8_t buf[10 * DATA_MESSAGE_SIZE];
+    uint8_t buf[8 * FLASH_LOG_SLOT_SIZE];
     uint32_t crc = 0;
     for (uint32_t offset = 0; offset < nbytes;) {
         uint32_t n = nbytes - offset < sizeof(buf) ? nbytes - offset : sizeof(buf);
@@ -1500,7 +1531,7 @@ void loop() {
         IO_LOG(debug_log("Time request deferred: no room left in the slot."));
     }
 
-set_state_pin(STATE_4);
+    set_state_pin(STATE_4);
     IO_LOG(debug_log("STATE 4"));
 
     // Local storage write happens last, after both LoRa exchanges (phase 3

@@ -271,7 +271,7 @@ plan's Verification section item 5 (hardware check) marked done.
 ## BUG-005 — Flash build hangs on the second cycle: flash chip doesn't answer after waking from standby
 
 **Severity:** Critical
-**Status:** Fix Planned
+**Status:** Fixed
 **Reported:** 2026-11-15
 **Fix plan:** `plans/bugfix-flash-wake-after-standby-plan.md`
 **Related requirements:** FR-002 (no reading after the first is stored), FR-003 (no
@@ -326,6 +326,13 @@ input protection and leave it in an undefined state on the shared SPI bus. Not y
 tested by removing the card. A logic-analyzer capture of the failing wake would
 settle it.
 
+*Found 2026-11-15 in fault test 2 (see work log):* a second unbounded wait.
+`SerialFlashChip::write()` splits any write that crosses a 256-byte page into one
+program per page and calls `wait()` before each page after the first. With 24-byte
+slots about one in eleven crosses a page, so a chip that stops answering mid-record
+hangs the node inside `flash_file.write()`. Fixed by 32-byte slots (ADR-002, plan
+step 6).
+
 **Work Log**
 
 **2026-11-15 11:20** — /fix-bug: flash build hangs on the second wake cycle (bench
@@ -367,6 +374,76 @@ uncommitted on `jhrg/flash-wake-after-standby`:
 Native tests 58/58 (6 new). SD build is the same size; the flash build has no new
 warnings or `pio check` findings. Bench verification (plan steps 3, 3a, 4 and 5) is
 not done, so the status stays `Fix Planned`.
+
+**2026-11-15 14:30** — Bench checks: "1. Worked - 60+ samples, all handled correctly.
+2. Test in progress - 5 samples so far and it seems OK. No error codes 3. Can you
+explain what you mean - Some temporary change of the code?"
+Plan verification step 3 (no card, at least 60 cycles) passes. Step 3a (card fitted)
+is running: 5 cycles, no hang, no error bits. With `SD_CS` now an input, the card
+may no longer block the wake at all. Explained the temporary code changes for the
+fault-injection steps 4 and 5. Noted a side effect for step 5: a write the chip
+ignores leaves an erased slot in the middle of the file. If the node then resets,
+the boot-time search can resume at that gap. Status stays `Fix Planned`.
+
+**2026-11-15 15:00** — "The first fault test had the expected result. For the second,
+how do I erase the flash?"
+Plan verification step 4 (wake fails) passes. The firmware has no erase path:
+UC-002 leaves erasing to a separate erase program with no requirement yet. Gave a
+temporary one-boot erase (`SerialFlash.eraseAll()` in `flash_log_init()`) to use
+after step 5. Status stays `Fix Planned`.
+
+**2026-11-15 15:45** — "for fault 2, the test does not behave as expected. The node
+starts and reports values until the third send, which sends data to the main node
+with a status of 0x04. It continues to send data but the 0x04 status remains. Then
+after 9-10 samples, the node hangs. STATE_4 is set but STATE_5 is not set."
+Plan verification step 5 fails. Found one more unbounded wait the fix missed:
+`SerialFlashChip::write()` splits a write at each 256-byte page and calls `wait()`
+before every page after the first. Records are 24 bytes, so about one slot in eleven
+crosses a page boundary. If the chip is asleep when such a slot is written, the
+second page waits forever inside `flash_file.write()`. That matches a hang between
+STATE_4 and STATE_5 on an injected cycle. Proposed fix: write each page part
+separately, with a bounded `flash_wait_ready()` between them. Why 0x04 shows on
+every cycle is not explained yet. The data message carries the previous cycle's
+status, so the text of the main node's error reports is needed. Status stays `Fix
+Planned`.
+
+**2026-11-15 16:00** — "Instead of making the page split, could we increase the record
+size to 32 bytes and avoid crossing the page boundary? ... We could reserve those
+extra four bytes for more information."
+Yes. 256 is a multiple of 32, and the data file starts on a block boundary, so a
+32-byte slot never crosses a page and SerialFlash's write is always one program.
+Records are 24 bytes (not 28 as first stated here), so a 32-byte slot leaves 8 spare
+bytes. Capacity falls from 84,649 to 63,487 hourly records (9.7 to 7.2 years; the
+file is 2 MB less one 64 KB block). This changes the on-flash format: format version
+2, a reader update, and an erase of existing data files. ADR-001 records 28-byte
+records, so the new layout should get its own ADR. Waiting for the user's go-ahead.
+
+**2026-11-15 16:15** — "Yes, do that. Keep the current record at 24 bytes, but in
+ADR-002, pad it out to 32 and note those are reserved ... Update BUG-005 and then make
+the change - you can just pad the bytes written. ... The reader will need updating,
+too. It should discard the padded data."
+Recorded ADR-002 (Accepted) and added the second unbounded wait to Root cause. Added
+plan step 6 and verification step 5a. Implementing 32-byte slots in the firmware
+and the reader; the record itself stays 24 bytes. Status stays `Fix Planned`.
+
+**2026-11-15 17:00** — "There are no other nodes that have this code. The pattern of
+0x04 error codes is now correct (30+ samples have been recorded). No hang." Reader:
+35 records stored, 24 written, 11 invalid slots skipped.
+With 32-byte slots, plan verification steps 5 and 5a pass. A fault on every third
+record over 35 cycles gives 11 faults, which matches the 11 skipped slots exactly;
+the other 24 records decode. The earlier "0x04 on every cycle" didn't recur. It was
+seen only with 24-byte slots and stays unexplained. No other node runs this firmware,
+so there is no version-1 data to save. Steps 3, 4, 5 and 5a pass. Step 3a (card
+fitted) had 5 clean cycles when last reported and has no final result. Status stays
+`Fix Planned` until the user sets it.
+
+**2026-11-15 17:20** — "step 3a Passed; Set BUG-005 to Fixed; I removed the bench test
+code in flash_log_record(); I want to keep the FLASH_ERASE_BUILD compile-time switch.
+Commit"
+Every verification step in the plan has passed (3, 3a, 4, 5, 5a), so the user set the
+status to `Fixed`. The erase block stays as a documented `FLASH_ERASE_BUILD` switch
+(default 0, flash build only), as the user asked. It stands in for UC-002's erase
+program, which has no requirement yet.
 
 ---
 

@@ -143,6 +143,18 @@ bool check_flash_log_header(const uint8_t *buf, uint32_t slot_size) {
            && buf[FLASH_LOG_MAGIC_SIZE + 1] == (uint8_t)slot_size;
 }
 
+bool build_flash_slot(uint8_t *slot, uint32_t slot_size, const void *record, uint32_t record_size) {
+    if (record_size > slot_size)
+        return false;
+    memcpy(slot, record, record_size);
+    memset(slot + record_size, 0, slot_size - record_size);
+    return true;
+}
+
+bool flash_page_aligned(uint32_t address) {
+    return address % SPI_FLASH_PAGE_SIZE == 0;
+}
+
 bool flash_id_valid(const uint8_t *id) {
     bool all_ff = id[0] == 0xFF && id[1] == 0xFF && id[2] == 0xFF;
     bool all_00 = id[0] == 0x00 && id[1] == 0x00 && id[2] == 0x00;

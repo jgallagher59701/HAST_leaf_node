@@ -1,7 +1,7 @@
 # Bugfix Plan: Flash build hangs on the second cycle — flash chip doesn't answer after waking from standby
 
 **Bug:** BUG-005
-**Status:** In Progress
+**Status:** Fixed (verified on the bench 2026-11-15)
 **Created:** 2026-11-15
 
 ## Summary
@@ -119,6 +119,26 @@ one missing record, a storage-error status bit and a LoRa error report.
   so this lowers the risk but doesn't remove it; steps 2–3 keep the node running
   regardless.
 
+**Step 6 — 32-byte slots so no record crosses a flash page (ADR-002; added
+2026-11-15 after verification step 5 hung).**
+- Found in step 5: `SerialFlashChip::write()` splits a write at each 256-byte page
+  and calls its unbounded `wait()` before every page after the first. With 24-byte
+  slots about one slot in eleven crosses a page, so a chip that stops answering
+  mid-record still hangs the node inside `flash_file.write()`, before step 3's
+  bounded wait can run.
+- Store each record in a 32-byte slot: the 24-byte `data_message_t` unchanged, then
+  8 reserved bytes written as `0x00`. The header slot is 32 bytes too.
+  `FLASH_LOG_FORMAT_VERSION` goes to 2.
+- Build-time checks: the record fits in a slot, and the slot size divides the 256-byte
+  page. Boot-time check: the data file starts on a page boundary; if not, init fails
+  (`STORAGE_INIT_ERROR`) rather than risk the hang.
+- Logic layer: a helper that builds a slot from a record (copy, zero the rest), with
+  native tests.
+- Reader (`tools/reader`, FR-013): accept 32-byte slots and format version 2, decode
+  the first 24 bytes of each slot and discard the reserved bytes; update its tests.
+- Existing version-1 files are refused at boot ("different format"), so each flash
+  node is downloaded and erased once.
+
 **Why this scope.** The retry in step 2 alone would cover this one symptom. The
 untimed waits in step 3 are the design gap that turns any flash fault into a dead
 node (NFR-001), whatever the cause, so they are fixed here too. Root-causing the lost
@@ -158,6 +178,11 @@ wake (step 1) matters but must not block making the node robust.
 5. **Fault injection: write never finishes.** Temporarily put the chip to sleep just
    before `flash_file.write()`. Expected: 0x04 set, a LoRa report, no hang, and the
    next cycle's wake succeeds and logging resumes.
+5a. **Slot format (step 6).** Erase the flash, run the normal build for a few cycles,
+   and download with the updated reader: records decode, none skipped. Then repeat
+   step 5 (fault injection on every third record) for at least 30 cycles, so several
+   injected records fall where a 24-byte slot would have crossed a page. Expected:
+   no hang. Also: `pytest tools/reader` passes.
 6. **Regression guard.** The native tests cover the pure helpers. The hang itself
    can only be caught on hardware, so verification steps 3–5 are the regression
    check; record their results in BUG-005.
@@ -206,3 +231,27 @@ Added IC-009 (no SD card in flash-build nodes) and recorded the decision on Open
 question 1. Revised step 2 while implementing: a new `flash_wake_verified()` instead
 of changing `flash_wakeup()`'s return, so `flash_log_init()` is unaffected, and the
 LoRa report moved into `flash_log_record()` so it is sent inside the node's slot.
+
+**2026-11-15 16:15** — "Yes, do that. Keep the current record at 24 bytes, but in
+ADR-002, pad it out to 32 and note those are reserved ... Update BUG-005 and then make
+the change - you can just pad the bytes written. ... The reader will need updating,
+too. It should discard the padded data."
+Verification step 5 hung: SerialFlash waits without a limit between the two page
+programs of a record that crosses a page. Recorded ADR-002 (32-byte slots, 8
+reserved bytes) and added step 6 and verification step 5a. Padding was chosen over
+splitting the write in the firmware because it also leaves room to grow the record;
+growing it is a separate feature.
+
+**2026-11-15 17:00** — "There are no other nodes that have this code. The pattern of
+0x04 error codes is now correct (30+ samples have been recorded). No hang." Reader:
+35 records, 24 written, 11 skipped.
+Verification steps 5 and 5a pass: 11 injected faults out of 35 cycles match the 11
+skipped slots exactly. Steps 3, 4, 5 and 5a now pass. Step 3a has no final result.
+Implementation is complete pending the user's call on BUG-005's status.
+
+**2026-11-15 17:20** — "step 3a Passed; Set BUG-005 to Fixed; ... I want to keep the
+FLASH_ERASE_BUILD compile-time switch. Commit"
+Every verification step has passed. The user set BUG-005 to Fixed, so this plan is
+marked Fixed too. `FLASH_ERASE_BUILD` is kept as a bench switch at the user's request.
+It isn't part of this plan's scope, and it stands in for UC-002's erase program
+until that has a requirement.

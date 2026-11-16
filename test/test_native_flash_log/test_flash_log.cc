@@ -19,7 +19,8 @@ void tearDown() {}
 // erased (all 0xFF) or written.
 // ---------------------------------------------------------------------------
 
-static const uint32_t SLOT = 24; // sizeof(data_message_t) on the SAMD21 target
+static const uint32_t SLOT = FLASH_LOG_SLOT_SIZE; // 32-byte slots (ADR-002)
+static const uint32_t RECORD = 24;              // sizeof(data_message_t) on the SAMD21 target
 static const uint32_t MAX_SLOTS = 64;
 static uint8_t fake_file[MAX_SLOTS * SLOT];
 static uint32_t reads = 0;
@@ -51,6 +52,11 @@ void test_file_length_is_chip_minus_directory_block() {
 void test_file_length_zero_when_chip_too_small() {
     TEST_ASSERT_EQUAL_UINT32(0u, flash_log_file_length(65536u, 65536u));
     TEST_ASSERT_EQUAL_UINT32(0u, flash_log_file_length(1000u, 65536u));
+}
+
+void test_slot_count_32_byte_slots_on_w25q16jv() {
+    // ADR-002: 63,488 slots, i.e. 63,487 records after the header slot.
+    TEST_ASSERT_EQUAL_UINT32(63488u, flash_log_slot_count(2031616u, FLASH_LOG_SLOT_SIZE));
 }
 
 void test_slot_count_rounds_down() {
@@ -157,7 +163,7 @@ void test_header_rejects_wrong_magic_version_or_size() {
     TEST_ASSERT_FALSE(check_flash_log_header(buf, SLOT));
 
     build_flash_log_header(buf, SLOT, 3);
-    TEST_ASSERT_FALSE(check_flash_log_header(buf, 28)); // record layout changed size
+    TEST_ASSERT_FALSE(check_flash_log_header(buf, 24)); // version-1 slot size
 
     memset(buf, 0xFF, SLOT); // erased header slot
     TEST_ASSERT_FALSE(check_flash_log_header(buf, SLOT));
@@ -265,10 +271,63 @@ void test_deadline_passed_zero_timeout() {
     TEST_ASSERT_TRUE(deadline_passed(42, 42, 0));
 }
 
+// --- 32-byte slots (ADR-002, BUG-005) ---
+
+void test_format_version_is_2() {
+    TEST_ASSERT_EQUAL_UINT8(2, FLASH_LOG_FORMAT_VERSION);
+}
+
+void test_build_flash_slot_pads_with_zeros() {
+    uint8_t record[RECORD];
+    for (uint32_t i = 0; i < RECORD; ++i)
+        record[i] = (uint8_t)(0xA0 + i);
+    uint8_t slot[SLOT];
+    memset(slot, 0xFF, sizeof(slot));
+    TEST_ASSERT_TRUE(build_flash_slot(slot, SLOT, record, RECORD));
+    TEST_ASSERT_EQUAL_MEMORY(record, slot, RECORD);
+    for (uint32_t i = RECORD; i < SLOT; ++i)
+        TEST_ASSERT_EQUAL_UINT8(0, slot[i]);
+    TEST_ASSERT_FALSE(slot_is_erased(slot, SLOT));
+}
+
+void test_build_flash_slot_rejects_oversize_record() {
+    uint8_t record[SLOT + 1] = {0};
+    uint8_t slot[SLOT];
+    memset(slot, 0xFF, sizeof(slot));
+    TEST_ASSERT_FALSE(build_flash_slot(slot, SLOT, record, SLOT + 1));
+    TEST_ASSERT_TRUE(slot_is_erased(slot, SLOT)); // untouched
+}
+
+void test_build_flash_slot_exact_fit() {
+    uint8_t record[SLOT];
+    memset(record, 0x5A, sizeof(record));
+    uint8_t slot[SLOT];
+    TEST_ASSERT_TRUE(build_flash_slot(slot, SLOT, record, SLOT));
+    TEST_ASSERT_EQUAL_MEMORY(record, slot, SLOT);
+}
+
+void test_no_slot_crosses_a_page() {
+    // Every slot of a page-aligned file lies within one 256-byte page.
+    for (uint32_t s = 0; s < 1000; ++s) {
+        uint32_t first = s * SLOT;
+        uint32_t last = first + SLOT - 1;
+        TEST_ASSERT_EQUAL_UINT32(first / SPI_FLASH_PAGE_SIZE, last / SPI_FLASH_PAGE_SIZE);
+    }
+}
+
+void test_flash_page_aligned() {
+    TEST_ASSERT_TRUE(flash_page_aligned(0));
+    TEST_ASSERT_TRUE(flash_page_aligned(65536u)); // SerialFlash block-aligned file
+    TEST_ASSERT_TRUE(flash_page_aligned(256u));
+    TEST_ASSERT_FALSE(flash_page_aligned(24u));
+    TEST_ASSERT_FALSE(flash_page_aligned(65536u + 32u));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_file_length_is_chip_minus_directory_block);
     RUN_TEST(test_file_length_zero_when_chip_too_small);
+    RUN_TEST(test_slot_count_32_byte_slots_on_w25q16jv);
     RUN_TEST(test_slot_count_rounds_down);
     RUN_TEST(test_slot_count_zero_slot_size);
     RUN_TEST(test_slot_is_erased);
@@ -296,5 +355,11 @@ int main() {
     RUN_TEST(test_deadline_passed_basic);
     RUN_TEST(test_deadline_passed_across_millis_wrap);
     RUN_TEST(test_deadline_passed_zero_timeout);
+    RUN_TEST(test_format_version_is_2);
+    RUN_TEST(test_build_flash_slot_pads_with_zeros);
+    RUN_TEST(test_build_flash_slot_rejects_oversize_record);
+    RUN_TEST(test_build_flash_slot_exact_fit);
+    RUN_TEST(test_no_slot_crosses_a_page);
+    RUN_TEST(test_flash_page_aligned);
     return UNITY_END();
 }

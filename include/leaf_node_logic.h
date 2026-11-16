@@ -64,7 +64,20 @@ int adc_average_to_centivolts(long raw_sum, int n_samples);
 
 /// Version of the on-flash record format, stored in the header slot. Bump it
 /// whenever the record layout changes so the reader can refuse old/new files.
-constexpr uint8_t FLASH_LOG_FORMAT_VERSION = 1;
+/// Version 2 (ADR-002): 32-byte slots, the 24-byte record then reserved bytes.
+constexpr uint8_t FLASH_LOG_FORMAT_VERSION = 2;
+
+/// Size in bytes of one slot in the data file, header slot included (ADR-002).
+/// Larger than the record so it divides the flash page: no slot crosses a page.
+constexpr uint32_t FLASH_LOG_SLOT_SIZE = 32;
+
+/// Program page size of the W25Q16JV in bytes (datasheet Rev G). SerialFlash
+/// writes a page-crossing range as one program per page, with an unbounded
+/// wait between them (BUG-005), so no slot may cross a page.
+constexpr uint32_t SPI_FLASH_PAGE_SIZE = 256;
+
+static_assert(SPI_FLASH_PAGE_SIZE % FLASH_LOG_SLOT_SIZE == 0,
+              "a flash slot must divide the page size so no slot crosses a page (ADR-002)");
 
 /// Size in bytes of the header's magic number ("HSTF").
 constexpr uint32_t FLASH_LOG_MAGIC_SIZE = 4;
@@ -104,6 +117,14 @@ bool build_flash_log_header(uint8_t *buf, uint32_t slot_size, uint8_t node);
 /// True if buf (slot_size bytes) is a header this firmware wrote: matching
 /// magic, format version and slot size.
 bool check_flash_log_header(const uint8_t *buf, uint32_t slot_size);
+
+/// Fill slot (slot_size bytes) with the record_size-byte record, then zero
+/// the reserved bytes after it (ADR-002). Returns false, leaving slot
+/// untouched, if the record doesn't fit.
+bool build_flash_slot(uint8_t *slot, uint32_t slot_size, const void *record, uint32_t record_size);
+
+/// True if address (bytes from the start of the chip) is on a page boundary.
+bool flash_page_aligned(uint32_t address);
 
 /// True if the first 3 bytes of a JEDEC ID read (manufacturer, type, capacity)
 /// came from a chip that answered: not all 0xFF (silent chip, MISO pulled up)
