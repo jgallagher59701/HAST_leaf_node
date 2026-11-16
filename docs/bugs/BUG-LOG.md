@@ -447,6 +447,87 @@ program, which has no requirement yet.
 
 ---
 
+## BUG-006 — Boot-time time request silently dropped by the main node as a duplicate
+
+**Severity:** Medium
+**Status:** Fix Planned
+**Reported:** 2026-11-15
+**Fix plan:** `plans/bugfix-boot-time-request-plan.md`
+**Related requirements:** FR-005 (the boot-time clock sync fails; a later in-loop
+request makes up for it), UC-001 step 6. Also touches FR-003/NFR-005: the drop is a
+side effect of RadioHead's duplicate filter, which the reliable-datagram exchange
+depends on.
+
+**Reproduction steps:** (from the root-cause analysis; the user hasn't yet confirmed
+them against a main-node log)
+1. Boot the leaf node (any build with `LORA=1`) with the main node running. The boot
+   time request in `setup()` gets a reply and the leaf prints "Updated Date, Time
+   from main node".
+2. Reset or reflash the leaf **before** it sends its first data message from
+   `loop()`.
+3. On this boot the leaf waits about 5 s and prints `Unexpected response type: error`.
+4. On the main node's serial log, this request shows as a `Current time:` line with
+   **no** following `Received length:` line.
+5. Repeat step 2 and the failure repeats on every such boot. Once the leaf sends any
+   message from `loop()`, the next boot works again.
+
+**Expected behavior:** Per FR-005, the leaf sets its clock from the main node at
+boot whenever the main node is reachable.
+
+**Actual behavior:** The main node drops the boot-time request without replying.
+`receive_message()` times out after `WAIT_AVAILABLE` (5 s) and returns `nullptr`,
+`get_message_type(nullptr)` returns `error`, and the leaf prints `Unexpected
+response type: error` and sets `RFM95_NO_REPLY`. The clock stays at its
+compile-time seed until the first in-loop time request (every
+`TIME_REQUEST_SAMPLE_PERIOD` cycles).
+
+**Root cause:** RadioHead's duplicate filter (RadioHead 1.120,
+`RHReliableDatagram.cpp`).
+- `RHReliableDatagram` sets `_lastSequenceNumber = 0` in its constructor, and
+  `sendtoWait()` uses `++_lastSequenceNumber` as the header ID. So the first message
+  after every leaf boot, which is the `setup()` time request
+  (`src/leaf_node.cc:1391-1393`), always has ID 1.
+- The main node (`HAST_lora_main/src/main-node.cc:437`) receives with
+  `recvfromAck()`. That returns false, with no reply and no error, when
+  `_id == _seenIds[_from]`, because `RH_ENABLE_EXPLICIT_RETRY_DEDUP` is
+  unconditionally `#define`d to 0 in `RHReliableDatagram.h`. The main node doesn't
+  log the drop. It prints `Current time:` after `available()` and then nothing.
+- The request is a broadcast (BUG-001), so the main node doesn't ACK even the
+  duplicate. The leaf's `sendtoWait()` returns true either way.
+- So when the last message the main node accepted from this leaf was the previous
+  boot's ID‑1 time request, the new boot's ID‑1 request looks like a duplicate.
+  That happens whenever the leaf restarts before it sends anything from `loop()`,
+  which is common during bench work (reflash, reset, USB replug).
+- Only the first message after a boot is at risk. Once a message is accepted,
+  `_seenIds` moves to its ID, and IDs then go up by one. So the in-loop requests
+  (ID ≥ 2) always work, which matches the user's report.
+- The same filter runs the other way. A freshly booted leaf has `_seenIds[main] =
+  0`, so it would drop a main-node reply that happens to carry ID 0 (about 1 in 256,
+  depending on the main node's counter). This is rarer and has a different trigger.
+  The planned fix covers it too.
+- Checked the in-loop path (`src/leaf_node.cc:1500-1530`). It uses the same
+  `send_message()`/`receive_message()` helpers and the same timeouts, so it differs
+  from the boot path only in the header ID. No radio-timing race: the leaf enters RX
+  inside `waitAvailableTimeout()` microseconds after TX, long before the main node
+  can turn around a reply.
+
+**Work Log**
+
+**2026-11-15 20:18** — "/fix-bug When the leaf node boots, it sends a time request
+message to the main node. many times (most, but I have no data), the message
+resultsin ghte leaf node reporting: Unexpected response type: error. It works
+sometimes. ..." (then "The tree is clean")
+`error` comes from `get_message_type(nullptr)`, which means a receive timeout. It
+doesn't mean a bad reply. Followed the request into RadioHead and the main node
+(`HAST_lora_main`). After a reboot the leaf's first message ID is always 1, and the
+main node silently drops it if its last accepted message from this leaf was also
+ID 1. The user rated it Medium and accepted the reproduction steps as plausible,
+pending a check of the main-node log. Fix planned on the leaf side: a single retry
+of the boot time request (see the plan). A main-node or library change is noted as
+out of scope.
+
+---
+
 <!-- Add new bugs via /fix-bug, or by hand — keep the section format: metadata lines,
      then Reproduction / Expected / Actual / Root Cause. A bug with no reproduction
      steps yet is a symptom report, not a bug entry — get concrete steps before
